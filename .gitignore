@@ -1,10 +1,6 @@
-# Dependencies
-node_modules/
-package-lock.json.backup
-
 # Build outputs
+/target/
 dist/
-src-tauri/target/
 
 # System and logs
 .DS_Store

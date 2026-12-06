@@ -1,4 +1,4 @@
-name: CI Build Vi Drop
+name: CI Build Vi Drop (GPUI)
 
 on:
   push:
@@ -24,33 +24,53 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: 'npm'
-
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
       - name: Rust cache
         uses: swatinem/rust-cache@v2
-        with:
-          workspaces: './src-tauri -> target'
 
-      - name: Install dependencies
-        run: npm install
+      - name: Run Unit Tests
+        run: cargo test
 
-      - name: Build Tauri Application
-        env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      - name: Build Release Binary
+        run: cargo build --release
+
+      - name: Package macOS .app & .dmg
+        if: matrix.os == 'macos'
         shell: bash
         run: |
-          if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ]; then
-            npx tauri build
-          else
-            npx tauri build --config '{"bundle":{"createUpdaterArtifacts":false}}'
-          fi
+          APP_DIR="dist/Vi Drop.app"
+          mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
+          cp target/release/vidrop "$APP_DIR/Contents/MacOS/vidrop"
+          cp assets/icons/icon.icns "$APP_DIR/Contents/Resources/icon.icns"
+          cat > "$APP_DIR/Contents/Info.plist" << 'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key>
+            <string>Vi Drop</string>
+            <key>CFBundleDisplayName</key>
+            <string>Vi Drop</string>
+            <key>CFBundleIdentifier</key>
+            <string>com.vidrop.desktop</string>
+            <key>CFBundleVersion</key>
+            <string>2.0.0</string>
+            <key>CFBundleShortVersionString</key>
+            <string>2.0.0</string>
+            <key>CFBundleExecutable</key>
+            <string>vidrop</string>
+            <key>CFBundleIconFile</key>
+            <string>icon.icns</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF
+          hdiutil create -volname "Vi Drop" -srcfolder "$APP_DIR" -ov -format UDZO "dist/ViDrop-macOS.dmg"
 
       - name: Upload macOS Artifacts
         if: matrix.os == 'macos'
@@ -58,16 +78,12 @@ jobs:
         with:
           name: ViDrop-macOS
           path: |
-            src-tauri/target/release/bundle/dmg/*.dmg
-            src-tauri/target/release/bundle/macos/*.app
-          if-no-files-found: warn
+            dist/ViDrop-macOS.dmg
+            dist/Vi Drop.app
 
       - name: Upload Windows Artifacts
         if: matrix.os == 'windows'
         uses: actions/upload-artifact@v4
         with:
           name: ViDrop-Windows
-          path: |
-            src-tauri/target/release/bundle/nsis/*.exe
-            src-tauri/target/release/bundle/msi/*.msi
-          if-no-files-found: warn
+          path: target/release/vidrop.exe

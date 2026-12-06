@@ -1,0 +1,33 @@
+[package]
+name = "vidrop"
+version = "2.0.0"
+description = "Vi Drop - Truyền & Nhận File An Toàn Qua Wi-Fi (GPUI Native)"
+authors = ["Vi Drop"]
+edition = "2024"
+
+[dependencies]
+gpui = { version = "0.2.2", features = ["runtime_shaders"] }
+async-channel = "2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1", features = ["full"] }
+axum = { version = "0.7", features = ["multipart"] }
+tower-http = { version = "0.5", features = ["cors"] }
+tokio-util = { version = "0.7", features = ["io"] }
+local-ip-address = "0.6"
+qrcode = { version = "0.14", default-features = false }
+rand = "0.8"
+dirs = "5"
+chrono = "0.4"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+futures-util = "0.3"
+sha2 = "0.10"
+self-replace = "1.5"
+flate2 = "1"
+tar = "0.4"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

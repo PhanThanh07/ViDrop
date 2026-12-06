@@ -726,7 +726,9 @@ impl ViDropApp {
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(danger)
                                         .cursor_pointer()
-                                        .hover(move |s| s.bg(danger).text_color(gpui::white()))
+                                        .hover(move |s| {
+                                            s.bg(rgba(0xef444440)).border_color(danger)
+                                        })
                                         .on_click(cx.listener(|view, _, _, cx| {
                                             view.prompt_disconnect_peer(cx);
                                         }))
@@ -1208,11 +1210,9 @@ impl ViDropApp {
                             .cursor_pointer()
                             .hover(move |s| {
                                 if is_internet {
-                                    s.bg(danger).text_color(gpui::white())
+                                    s.bg(rgba(0xef444438)).border_color(danger)
                                 } else {
-                                    s.bg(outline_hover)
-                                        .border_color(border_active)
-                                        .text_color(primary)
+                                    s.bg(outline_hover).border_color(border_active)
                                 }
                             })
                             .on_click(cx.listener(|view, _, _, cx| {

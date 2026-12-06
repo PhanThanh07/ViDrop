@@ -1,6 +1,6 @@
 [package]
 name = "vidrop"
-version = "2.2.0"
+version = "2.2.1"
 description = "Vi Drop - Truyền & Nhận File An Toàn Qua Wi-Fi (GPUI Native)"
 authors = ["Vi Drop"]
 edition = "2024"

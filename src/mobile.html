@@ -724,7 +724,7 @@
     const receiveBadge = document.getElementById('receiveBadge');
 
     let selectedFiles = [];
-    let pollingInterval = null;
+    let eventSource = null;
     let detectedDevice = '';
 
     function detectDeviceName() {
@@ -770,7 +770,7 @@
           if (data.connected) {
             enterConnectedView(data.client_name || currentClientName);
             updateSharedFiles(data.shared_files || []);
-            startPolling();
+            startSseStream();
             return;
           }
         } catch (e) {
@@ -806,13 +806,19 @@
       badgeLiveText.innerText = 'Đã kết nối';
     }
 
+    function stopSseStream() {
+      if (eventSource) {
+        try {
+          eventSource.close();
+        } catch (e) {}
+        eventSource = null;
+      }
+    }
+
     function clearSession() {
       currentSessionId = '';
       localStorage.removeItem('vidrop_session_id');
-      if (pollingInterval) {
-        clearInterval(pollingInterval);
-        pollingInterval = null;
-      }
+      stopSseStream();
 
       // Reset toàn bộ trạng thái gửi/nhận trên điện thoại về ban đầu
       selectedFiles = [];
@@ -876,7 +882,7 @@
           localStorage.setItem('vidrop_session_id', currentSessionId);
           alertPairWaiting.style.display = 'none';
           enterConnectedView(data.client_name || name);
-          startPolling();
+          startSseStream();
         } else {
           throw new Error(data.message || 'Máy tính đã từ chối kết nối');
         }
@@ -896,25 +902,56 @@
       }
     }
 
-    function startPolling() {
-      if (pollingInterval) clearInterval(pollingInterval);
-      pollingInterval = setInterval(async () => {
-        if (!currentSessionId) return;
+    function startSseStream() {
+      stopSseStream();
+      if (!currentSessionId || !token) return;
+
+      const sseUrl = `/events?token=${encodeURIComponent(token)}&session_id=${encodeURIComponent(currentSessionId)}`;
+      const es = new EventSource(sseUrl);
+      eventSource = es;
+
+      es.addEventListener('shared_files', (event) => {
         try {
-          const resp = await fetch(`/session-status?token=${encodeURIComponent(token)}&session_id=${encodeURIComponent(currentSessionId)}`);
-          const data = await resp.json();
-          if (!data.connected) {
-            alert('Máy tính đã ngắt kết nối phiên làm việc này.');
-            clearSession();
-            checkServerStatus();
-            return;
-          }
-          updateSharedFiles(data.shared_files || []);
+          const data = JSON.parse(event.data);
+          updateSharedFiles(data.files || []);
         } catch (e) {
-          console.error('Polling error:', e);
+          console.error('SSE shared_files parse error:', e);
         }
-      }, 1500);
+      });
+
+      es.addEventListener('disconnected', (event) => {
+        let msg = 'Máy tính đã ngắt kết nối phiên làm việc này.';
+        try {
+          const data = JSON.parse(event.data);
+          if (data && data.message) msg = data.message;
+        } catch (e) {}
+        stopSseStream();
+        alert(msg);
+        clearSession();
+        checkServerStatus();
+      });
+
+      es.onerror = () => {
+        // Trình duyệt tự động kết nối lại SSE khi mạng Wi-Fi hồi phục;
+        // nếu kết nối bị đóng hẳn, kiểm tra lại trạng thái phiên sau một nhịp ngắn.
+        if (es.readyState === EventSource.CLOSED && currentSessionId) {
+          setTimeout(() => {
+            if (currentSessionId && (!eventSource || eventSource.readyState === EventSource.CLOSED)) {
+              checkServerStatus();
+            }
+          }, 1500);
+        }
+      };
     }
+
+    // Khi người dùng mở lại tab trên iOS Safari / Android Chrome sau khi khóa màn hình
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible' && currentSessionId) {
+        if (!eventSource || eventSource.readyState === EventSource.CLOSED) {
+          checkServerStatus();
+        }
+      }
+    });
 
     async function handleDisconnect() {
       if (!confirm('Bạn có chắc muốn rời phiên kết nối với máy tính?')) return;
@@ -1063,8 +1100,13 @@
         formData.append('files', selectedFiles[i]);
       }
 
+      const fileSizes = selectedFiles.map(f => f.size).join(',');
       const xhr = new XMLHttpRequest();
-      xhr.open('POST', `/upload?token=${encodeURIComponent(token)}&session_id=${encodeURIComponent(currentSessionId)}`, true);
+      xhr.open(
+        'POST',
+        `/upload?token=${encodeURIComponent(token)}&session_id=${encodeURIComponent(currentSessionId)}&sizes=${encodeURIComponent(fileSizes)}`,
+        true
+      );
 
       let startTime = Date.now();
       let prevLoaded = 0;

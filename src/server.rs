@@ -1,24 +1,30 @@
 use crate::state::{
-    AppState, ConnectedPeer, PairRequestEvent, PairRequestInput, ReceivedFile, UiEvent,
-    current_date_folder_name, format_size, generate_random_token, percent_encode,
-    sanitize_filename,
+    AppState, ConnectedPeer, IncomingTransfer, MobileSseEvent, PairRequestEvent, PairRequestInput,
+    ReceivedFile, UiEvent, current_date_folder_name, format_size, generate_random_token,
+    percent_encode, sanitize_filename,
 };
 use axum::{
     Router,
     body::Body,
     extract::{DefaultBodyLimit, Multipart, Path as AxumPath, Query, State},
     http::{
-        StatusCode,
+        HeaderMap, StatusCode,
         header::{CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE},
     },
-    response::{Html, IntoResponse, Json, Response},
+    response::{
+        Html, IntoResponse, Json, Response,
+        sse::{Event, KeepAlive, Sse},
+    },
     routing::{get, post},
 };
 use chrono::Local;
+use futures_util::stream::{self, Stream};
 use serde::Deserialize;
+use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::sync::oneshot;
+use std::time::{Duration, Instant};
+use tokio::sync::{broadcast, oneshot};
 use tower_http::cors::CorsLayer;
 
 const MOBILE_HTML: &str = include_str!("mobile.html");
@@ -34,12 +40,49 @@ struct AuthSessionQuery {
     session_id: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct UploadQuery {
+    token: Option<String>,
+    session_id: Option<String>,
+    sizes: Option<String>,
+}
+
+/// RAII guard đảm bảo luôn phát sự kiện UploadFinished kể cả khi kết nối bị ngắt giữa chừng
+struct TransferGuard {
+    state: Arc<AppState>,
+    transfer_id: Option<String>,
+}
+
+impl TransferGuard {
+    fn new(state: Arc<AppState>, transfer_id: String) -> Self {
+        Self {
+            state,
+            transfer_id: Some(transfer_id),
+        }
+    }
+
+    fn finish(mut self) {
+        if let Some(id) = self.transfer_id.take() {
+            self.state.emit(UiEvent::UploadFinished { transfer_id: id });
+        }
+    }
+}
+
+impl Drop for TransferGuard {
+    fn drop(&mut self) {
+        if let Some(id) = self.transfer_id.take() {
+            self.state.emit(UiEvent::UploadFinished { transfer_id: id });
+        }
+    }
+}
+
 pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/", get(handle_web_root))
         .route("/check-peer", get(handle_check_peer))
         .route("/pair-request", post(handle_pair_request))
         .route("/session-status", get(handle_session_status))
+        .route("/events", get(handle_mobile_events))
         .route("/disconnect-session", post(handle_disconnect_session))
         .route("/download-file/:file_id", get(handle_download_file))
         .route(
@@ -183,7 +226,7 @@ async fn handle_pair_request(
     state.emit(UiEvent::PairRequest(event));
 
     // Chờ người dùng máy tính phản hồi trong tối đa 60 giây
-    match tokio::time::timeout(std::time::Duration::from_secs(60), rx).await {
+    match tokio::time::timeout(Duration::from_secs(60), rx).await {
         Ok(Ok(true)) => {
             let session_id = generate_random_token();
             let peer = ConnectedPeer {
@@ -272,6 +315,150 @@ async fn handle_session_status(
     }))
 }
 
+enum SseStreamState {
+    InitInvalid,
+    InitValid {
+        state: Arc<AppState>,
+        session_id: String,
+        rx: broadcast::Receiver<MobileSseEvent>,
+    },
+    Streaming {
+        state: Arc<AppState>,
+        session_id: String,
+        rx: broadcast::Receiver<MobileSseEvent>,
+    },
+    Done,
+}
+
+/// Luồng Server-Sent Events (SSE) gửi cập nhật tức thì từ máy tính xuống điện thoại (không polling)
+async fn handle_mobile_events(
+    Query(query): Query<AuthSessionQuery>,
+    State(state): State<Arc<AppState>>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let session_id = query.session_id.unwrap_or_default();
+    let token_ok = state.is_token_valid(query.token.as_deref());
+    let session_ok = state.is_active_session(&session_id);
+
+    // Đăng ký broadcast receiver TRƯỚC khi đọc danh sách ban đầu để tránh lỡ sự kiện
+    let initial_state = if token_ok && session_ok {
+        let rx = state.mobile_tx.subscribe();
+        SseStreamState::InitValid {
+            state: state.clone(),
+            session_id,
+            rx,
+        }
+    } else {
+        SseStreamState::InitInvalid
+    };
+
+    let event_stream = stream::unfold(initial_state, |stream_state| async move {
+        match stream_state {
+            SseStreamState::Done => None,
+            SseStreamState::InitInvalid => {
+                let payload = serde_json::json!({
+                    "message": "Phiên kết nối không hợp lệ hoặc máy tính đã ngắt kết nối."
+                });
+                let ev = Event::default()
+                    .event("disconnected")
+                    .data(payload.to_string());
+                Some((Ok(ev), SseStreamState::Done))
+            }
+            SseStreamState::InitValid {
+                state,
+                session_id,
+                rx,
+            } => {
+                let files = state.shared_to_mobile.read().unwrap().clone();
+                let payload = serde_json::json!({ "files": files });
+                let ev = Event::default()
+                    .event("shared_files")
+                    .data(payload.to_string());
+                Some((
+                    Ok(ev),
+                    SseStreamState::Streaming {
+                        state,
+                        session_id,
+                        rx,
+                    },
+                ))
+            }
+            SseStreamState::Streaming {
+                state,
+                session_id,
+                mut rx,
+            } => loop {
+                if !state.is_active_session(&session_id) {
+                    let payload = serde_json::json!({
+                        "message": "Máy tính đã ngắt kết nối phiên làm việc này."
+                    });
+                    let ev = Event::default()
+                        .event("disconnected")
+                        .data(payload.to_string());
+                    return Some((Ok(ev), SseStreamState::Done));
+                }
+
+                match rx.recv().await {
+                    Ok(MobileSseEvent::SharedFiles { files }) => {
+                        let payload = serde_json::json!({ "files": files });
+                        let ev = Event::default()
+                            .event("shared_files")
+                            .data(payload.to_string());
+                        return Some((
+                            Ok(ev),
+                            SseStreamState::Streaming {
+                                state,
+                                session_id,
+                                rx,
+                            },
+                        ));
+                    }
+                    Ok(MobileSseEvent::Disconnected { message }) => {
+                        let payload = serde_json::json!({ "message": message });
+                        let ev = Event::default()
+                            .event("disconnected")
+                            .data(payload.to_string());
+                        return Some((Ok(ev), SseStreamState::Done));
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        // Đồng bộ lại trạng thái mới nhất nếu bị trễ tin nhắn
+                        if !state.is_active_session(&session_id) {
+                            let payload = serde_json::json!({
+                                "message": "Máy tính đã ngắt kết nối phiên làm việc này."
+                            });
+                            let ev = Event::default()
+                                .event("disconnected")
+                                .data(payload.to_string());
+                            return Some((Ok(ev), SseStreamState::Done));
+                        }
+                        let files = state.shared_to_mobile.read().unwrap().clone();
+                        let payload = serde_json::json!({ "files": files });
+                        let ev = Event::default()
+                            .event("shared_files")
+                            .data(payload.to_string());
+                        return Some((
+                            Ok(ev),
+                            SseStreamState::Streaming {
+                                state,
+                                session_id,
+                                rx,
+                            },
+                        ));
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {
+                        return None;
+                    }
+                }
+            },
+        }
+    });
+
+    Sse::new(event_stream).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("ping"),
+    )
+}
+
 async fn handle_disconnect_session(
     Query(query): Query<AuthSessionQuery>,
     State(state): State<Arc<AppState>>,
@@ -287,8 +474,18 @@ async fn handle_disconnect_session(
     }
 }
 
+fn parse_file_sizes(sizes_param: Option<&str>) -> Vec<u64> {
+    let Some(raw) = sizes_param else {
+        return Vec::new();
+    };
+    raw.split(',')
+        .filter_map(|part| part.trim().parse::<u64>().ok())
+        .collect()
+}
+
 async fn handle_upload(
-    Query(query): Query<AuthSessionQuery>,
+    Query(query): Query<UploadQuery>,
+    headers: HeaderMap,
     State(state): State<Arc<AppState>>,
     mut multipart: Multipart,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
@@ -307,6 +504,12 @@ async fn handle_upload(
         ));
     }
 
+    let expected_sizes = parse_file_sizes(query.sizes.as_deref());
+    let header_content_len = headers
+        .get(CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok());
+
     let mut saved_files = Vec::new();
     let base_dir = state.save_dir.read().unwrap().clone();
     let daily_dir = base_dir.join(current_date_folder_name());
@@ -316,6 +519,8 @@ async fn handle_upload(
             format!("Không thể tạo thư mục lưu theo ngày: {}", e),
         )
     })?;
+
+    let mut field_index: usize = 0;
 
     while let Some(mut field) = multipart.next_field().await.map_err(|e| {
         (
@@ -327,6 +532,30 @@ async fn handle_upload(
             .file_name()
             .unwrap_or("unnamed_file")
             .to_string();
+
+        let expected_size = expected_sizes
+            .get(field_index)
+            .copied()
+            .or_else(|| {
+                if field_index == 0 && expected_sizes.is_empty() {
+                    header_content_len
+                } else {
+                    None
+                }
+            });
+        field_index += 1;
+
+        let transfer_id = generate_random_token()[0..10].to_string();
+        let guard = TransferGuard::new(state.clone(), transfer_id.clone());
+
+        // Thông báo lên giao diện Desktop ngay khi bắt đầu nhận file
+        state.emit(UiEvent::UploadProgress(IncomingTransfer {
+            transfer_id: transfer_id.clone(),
+            filename: raw_filename.clone(),
+            received_bytes: 0,
+            total_bytes: expected_size,
+            speed_bytes_per_sec: 0.0,
+        }));
 
         let final_filename = sanitize_filename(&raw_filename);
         let destination_path = daily_dir.join(&final_filename);
@@ -342,19 +571,53 @@ async fn handle_upload(
             })?;
 
         let mut total_bytes: u64 = 0;
+        let transfer_started = Instant::now();
+        let mut last_emit = Instant::now();
+        let mut window_bytes: u64 = 0;
+        let mut smoothed_speed: f64 = 0.0;
+
         while let Some(chunk) = field.chunk().await.map_err(|e| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("Lỗi nhận chunk dữ liệu: {}", e),
             )
         })? {
-            total_bytes += chunk.len() as u64;
+            let chunk_len = chunk.len() as u64;
+            total_bytes += chunk_len;
+            window_bytes += chunk_len;
+
             out_file.write_all(&chunk).await.map_err(|e| {
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     format!("Lỗi ghi dữ liệu vào ổ cứng: {}", e),
                 )
             })?;
+
+            let elapsed = last_emit.elapsed();
+            if elapsed >= Duration::from_millis(80) {
+                let secs = elapsed.as_secs_f64();
+                let inst_speed = if secs > 0.0 {
+                    window_bytes as f64 / secs
+                } else {
+                    0.0
+                };
+                smoothed_speed = if smoothed_speed == 0.0 {
+                    inst_speed
+                } else {
+                    smoothed_speed * 0.65 + inst_speed * 0.35
+                };
+
+                state.emit(UiEvent::UploadProgress(IncomingTransfer {
+                    transfer_id: transfer_id.clone(),
+                    filename: raw_filename.clone(),
+                    received_bytes: total_bytes,
+                    total_bytes: expected_size.map(|s| s.max(total_bytes)),
+                    speed_bytes_per_sec: smoothed_speed,
+                }));
+
+                last_emit = Instant::now();
+                window_bytes = 0;
+            }
         }
 
         out_file.flush().await.map_err(|e| {
@@ -363,6 +626,23 @@ async fn handle_upload(
                 format!("Lỗi đồng bộ dữ liệu vào ổ cứng: {}", e),
             )
         })?;
+
+        // Phát tiến độ 100% ngắn gọn rồi hoàn tất
+        let avg_speed = {
+            let secs = transfer_started.elapsed().as_secs_f64();
+            if secs > 0.0 {
+                total_bytes as f64 / secs
+            } else {
+                smoothed_speed
+            }
+        };
+        state.emit(UiEvent::UploadProgress(IncomingTransfer {
+            transfer_id: transfer_id.clone(),
+            filename: raw_filename.clone(),
+            received_bytes: total_bytes,
+            total_bytes: Some(total_bytes),
+            speed_bytes_per_sec: avg_speed,
+        }));
 
         let received = ReceivedFile {
             id: generate_random_token()[0..8].to_string(),
@@ -375,6 +655,7 @@ async fn handle_upload(
         };
 
         state.received_files.write().unwrap().push(received.clone());
+        guard.finish();
         state.emit(UiEvent::FileReceived(received.clone()));
 
         saved_files.push(received);
@@ -465,4 +746,16 @@ async fn handle_download_file(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_file_sizes() {
+        assert_eq!(parse_file_sizes(None), Vec::<u64>::new());
+        assert_eq!(parse_file_sizes(Some("1024,2048,500")), vec![1024, 2048, 500]);
+        assert_eq!(parse_file_sizes(Some("100, invalid, 200")), vec![100, 200]);
+    }
 }

@@ -5,7 +5,7 @@ use rand::{Rng, distributions::Alphanumeric};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, RwLock};
-use tokio::sync::oneshot;
+use tokio::sync::{broadcast, oneshot};
 
 #[derive(Clone, Debug)]
 pub struct QrMatrix {
@@ -95,12 +95,30 @@ pub struct UpdateInfo {
 }
 
 #[derive(Debug, Clone)]
+pub struct IncomingTransfer {
+    pub transfer_id: String,
+    pub filename: String,
+    pub received_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub speed_bytes_per_sec: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum MobileSseEvent {
+    SharedFiles { files: Vec<SharedFileForMobile> },
+    Disconnected { message: String },
+}
+
+#[derive(Debug, Clone)]
 pub enum UiEvent {
     TokenRefreshed(ServerInfo),
     PairRequest(PairRequestEvent),
     PairRequestCancelled { request_id: String },
     PeerConnected(ConnectedPeer),
     PeerDisconnected,
+    UploadProgress(IncomingTransfer),
+    UploadFinished { transfer_id: String },
     FileReceived(ReceivedFile),
     ReceivedFilesReset,
     SharedFilesUpdated(Vec<SharedFileForMobile>),
@@ -121,6 +139,7 @@ pub struct AppState {
     pub save_dir: RwLock<PathBuf>,
     pub received_files: RwLock<Vec<ReceivedFile>>,
     pub ui_tx: Sender<UiEvent>,
+    pub mobile_tx: broadcast::Sender<MobileSseEvent>,
     pub active_peer: RwLock<Option<ConnectedPeer>>,
     pub pending_pair: Mutex<Option<(String, String, oneshot::Sender<bool>)>>,
     pub shared_to_mobile: RwLock<Vec<SharedFileForMobile>>,
@@ -129,6 +148,7 @@ pub struct AppState {
 impl AppState {
     pub fn new(ui_tx: Sender<UiEvent>, port: u16, local_ip: String, save_dir: PathBuf) -> Self {
         let token = generate_random_token();
+        let (mobile_tx, _) = broadcast::channel(64);
         Self {
             token: RwLock::new(token),
             port,
@@ -136,6 +156,7 @@ impl AppState {
             save_dir: RwLock::new(save_dir),
             received_files: RwLock::new(Vec::new()),
             ui_tx,
+            mobile_tx,
             active_peer: RwLock::new(None),
             pending_pair: Mutex::new(None),
             shared_to_mobile: RwLock::new(Vec::new()),
@@ -144,6 +165,10 @@ impl AppState {
 
     pub fn emit(&self, event: UiEvent) {
         let _ = self.ui_tx.try_send(event);
+    }
+
+    pub fn notify_mobile(&self, event: MobileSseEvent) {
+        let _ = self.mobile_tx.send(event);
     }
 
     pub fn get_server_info(&self) -> Result<ServerInfo, String> {
@@ -226,6 +251,9 @@ impl AppState {
         self.emit(UiEvent::SharedFilesUpdated(Vec::new()));
         self.emit(UiEvent::ReceivedFilesReset);
         if had_peer {
+            self.notify_mobile(MobileSseEvent::Disconnected {
+                message: "Máy tính đã ngắt kết nối phiên làm việc này.".to_string(),
+            });
             self.emit(UiEvent::PeerDisconnected);
         }
     }
@@ -289,6 +317,9 @@ impl AppState {
 
         let updated = self.shared_to_mobile.read().unwrap().clone();
         self.emit(UiEvent::SharedFilesUpdated(updated.clone()));
+        self.notify_mobile(MobileSseEvent::SharedFiles {
+            files: updated.clone(),
+        });
         Ok((updated, added_count))
     }
 
@@ -298,6 +329,9 @@ impl AppState {
         let updated = shared.clone();
         drop(shared);
         self.emit(UiEvent::SharedFilesUpdated(updated.clone()));
+        self.notify_mobile(MobileSseEvent::SharedFiles {
+            files: updated.clone(),
+        });
         updated
     }
 

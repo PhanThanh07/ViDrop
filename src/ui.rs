@@ -1,7 +1,7 @@
 use crate::config::AppConfig;
 use crate::state::{
-    AppState, ConnectedPeer, PairRequestEvent, ReceivedFile, ServerInfo, SharedFileForMobile,
-    UiEvent, UpdateInfo, format_size,
+    AppState, ConnectedPeer, IncomingTransfer, PairRequestEvent, ReceivedFile, ServerInfo,
+    SharedFileForMobile, UiEvent, UpdateInfo, format_size,
 };
 use crate::theme::ThemePalette;
 use crate::updater;
@@ -49,6 +49,7 @@ pub struct ViDropApp {
     active_peer: Option<ConnectedPeer>,
     shared_files: Vec<SharedFileForMobile>,
     received_files: Vec<ReceivedFile>,
+    active_transfers: Vec<IncomingTransfer>,
     dark_mode: bool,
     config: AppConfig,
 
@@ -101,6 +102,7 @@ impl ViDropApp {
             active_peer: None,
             shared_files: Vec::new(),
             received_files: Vec::new(),
+            active_transfers: Vec::new(),
             dark_mode,
             config,
             pair_modal: None,
@@ -142,7 +144,23 @@ impl ViDropApp {
                 self.active_peer = None;
                 self.shared_files.clear();
                 self.received_files.clear();
+                self.active_transfers.clear();
                 self.show_toast("🔌 Thiết bị đã ngắt kết nối", cx);
+            }
+            UiEvent::UploadProgress(transfer) => {
+                if let Some(existing) = self
+                    .active_transfers
+                    .iter_mut()
+                    .find(|t| t.transfer_id == transfer.transfer_id)
+                {
+                    *existing = transfer;
+                } else {
+                    self.active_transfers.push(transfer);
+                }
+            }
+            UiEvent::UploadFinished { transfer_id } => {
+                self.active_transfers
+                    .retain(|t| t.transfer_id != transfer_id);
             }
             UiEvent::FileReceived(file) => {
                 let display_name = if file.original_name.is_empty() {
@@ -155,6 +173,7 @@ impl ViDropApp {
             }
             UiEvent::ReceivedFilesReset => {
                 self.received_files.clear();
+                self.active_transfers.clear();
             }
             UiEvent::SharedFilesUpdated(files) => {
                 self.shared_files = files;
@@ -227,6 +246,7 @@ impl ViDropApp {
                 self.active_peer = None;
                 self.shared_files.clear();
                 self.received_files.clear();
+                self.active_transfers.clear();
                 self.show_toast("⚡ Đã làm mới mã QR!", cx);
             }
             Err(err) => {
@@ -393,6 +413,7 @@ impl ViDropApp {
                 self.active_peer = None;
                 self.shared_files.clear();
                 self.received_files.clear();
+                self.active_transfers.clear();
                 self.show_toast(
                     format!(
                         "🔌 Đã ngắt kết nối với '{}' và làm sạch trạng thái",
@@ -1378,6 +1399,8 @@ impl ViDropApp {
         let total_mb = (total_bytes as f64) / (1024.0 * 1024.0);
         let total_size_label = format!("Tổng: {:.1} MB", total_mb);
         let has_files = !self.received_files.is_empty();
+        let has_active_transfers = !self.active_transfers.is_empty();
+        let active_transfer_label = format!("⬇️ Đang nhận {} file...", self.active_transfers.len());
 
         let danger = t.danger;
         let danger_bg = t.danger_soft_bg;
@@ -1435,7 +1458,22 @@ impl ViDropApp {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(t.primary)
                                     .child(count_badge),
-                            ),
+                            )
+                            .when(has_active_transfers, |el| {
+                                el.child(
+                                    div()
+                                        .px(px(9.0))
+                                        .py(px(2.0))
+                                        .rounded_full()
+                                        .bg(t.badge_live_bg)
+                                        .border_1()
+                                        .border_color(t.badge_live_border)
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(t.badge_live_text)
+                                        .child(active_transfer_label),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -1470,8 +1508,8 @@ impl ViDropApp {
                             }),
                     ),
             )
-            // Body: Empty state or Scrollable file list
-            .child(if !has_files {
+            // Body: Empty state or Scrollable file list (bao gồm tiến trình đang nhận + file đã xong)
+            .child(if !has_files && !has_active_transfers {
                 div()
                     .flex_1()
                     .flex()
@@ -1507,6 +1545,139 @@ impl ViDropApp {
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
+                    // 1. Các file đang được truyền tới (real-time progress bar + tốc độ MB/s)
+                    .children(self.active_transfers.iter().map(|tr| {
+                        let meta = file_icon_meta(&tr.filename);
+                        let row_id = SharedString::from(format!("incoming-{}", tr.transfer_id));
+                        let pct_float = match tr.total_bytes {
+                            Some(total) if total > 0 => {
+                                ((tr.received_bytes as f32) / (total as f32)).clamp(0.0, 1.0)
+                            }
+                            _ => 0.0,
+                        };
+                        let pct_text = match tr.total_bytes {
+                            Some(total) if total > 0 => {
+                                format!("{}%", (pct_float * 100.0).round() as u32)
+                            }
+                            _ => "Đang nhận...".to_string(),
+                        };
+                        let bytes_text = match tr.total_bytes {
+                            Some(total) if total > 0 => format!(
+                                "{} / {}",
+                                format_size(tr.received_bytes),
+                                format_size(total)
+                            ),
+                            _ => format!("{} đã nhận", format_size(tr.received_bytes)),
+                        };
+                        let speed_text = if tr.speed_bytes_per_sec >= 1.0 {
+                            format!("⚡ {}/s", format_size(tr.speed_bytes_per_sec as u64))
+                        } else {
+                            "⚡ Đang kết nối...".to_string()
+                        };
+
+                        div()
+                            .id(row_id)
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .px(px(14.0))
+                            .py(px(11.0))
+                            .rounded(px(12.0))
+                            .bg(t.primary_soft_bg)
+                            .border_1()
+                            .border_color(t.primary_soft_border)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(10.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(10.0))
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .size(px(34.0))
+                                                    .rounded(px(9.0))
+                                                    .bg(meta.bg)
+                                                    .border_1()
+                                                    .border_color(meta.border)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_size(px(16.0))
+                                                    .flex_shrink_0()
+                                                    .child(meta.emoji),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .overflow_hidden()
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(13.0))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(t.text_main)
+                                                            .truncate()
+                                                            .child(tr.filename.clone()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(8.0))
+                                                            .text_size(px(11.5))
+                                                            .text_color(t.text_muted)
+                                                            .child(bytes_text)
+                                                            .child("•")
+                                                            .child(
+                                                                div()
+                                                                    .text_color(t.primary)
+                                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                                    .child(speed_text),
+                                                            ),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(9.0))
+                                            .py(px(3.0))
+                                            .rounded_full()
+                                            .bg(t.primary)
+                                            .text_color(gpui::white())
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::BOLD)
+                                            .flex_shrink_0()
+                                            .child(pct_text),
+                                    ),
+                            )
+                            // Progress bar track
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(px(6.0))
+                                    .rounded_full()
+                                    .bg(t.border)
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(relative(pct_float))
+                                            .rounded_full()
+                                            .bg(t.primary),
+                                    ),
+                            )
+                    }))
+                    // 2. Các file đã nhận hoàn tất (mới nhất ở trên)
                     .children(self.received_files.iter().rev().map(|file| {
                         let meta = file_icon_meta(&file.filename);
                         let id_open = file.id.clone();

@@ -4,6 +4,7 @@ use crate::state::{
     SharedFileForMobile, UiEvent, UpdateInfo, format_size,
 };
 use crate::theme::ThemePalette;
+use crate::tunnel::TunnelManager;
 use crate::updater;
 use async_channel::Receiver;
 use gpui::{
@@ -43,6 +44,7 @@ struct UpdateProgressModalState {
 
 pub struct ViDropApp {
     state: Arc<AppState>,
+    tunnel_manager: Arc<TunnelManager>,
     tokio_handle: tokio::runtime::Handle,
     focus_handle: FocusHandle,
     server_info: ServerInfo,
@@ -52,6 +54,10 @@ pub struct ViDropApp {
     active_transfers: Vec<IncomingTransfer>,
     dark_mode: bool,
     config: AppConfig,
+
+    // Internet Tunnel (Cloudflare Quick Tunnel)
+    tunnel_starting: bool,
+    tunnel_status_msg: Option<String>,
 
     // Modals & notifications
     pair_modal: Option<PairRequestEvent>,
@@ -71,6 +77,7 @@ impl ViDropApp {
         ui_rx: Receiver<UiEvent>,
         tokio_handle: tokio::runtime::Handle,
         config: AppConfig,
+        tunnel_manager: Arc<TunnelManager>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -96,6 +103,7 @@ impl ViDropApp {
 
         Self {
             state,
+            tunnel_manager,
             tokio_handle,
             focus_handle,
             server_info,
@@ -105,6 +113,8 @@ impl ViDropApp {
             active_transfers: Vec::new(),
             dark_mode,
             config,
+            tunnel_starting: false,
+            tunnel_status_msg: None,
             pair_modal: None,
             confirm_modal: None,
             update_banner: None,
@@ -120,7 +130,15 @@ impl ViDropApp {
     fn handle_ui_event(&mut self, event: UiEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             UiEvent::TokenRefreshed(info) => {
+                let ip_changed = self.server_info.local_ip != info.local_ip;
+                let new_ip = info.local_ip.clone();
                 self.server_info = info;
+                if ip_changed && !self.server_info.is_internet_mode {
+                    self.show_toast(
+                        format!("📡 Đã tự động cập nhật địa chỉ Wi-Fi mới: {}", new_ip),
+                        cx,
+                    );
+                }
             }
             UiEvent::PairRequest(req) => {
                 self.pair_modal = Some(req);
@@ -204,6 +222,26 @@ impl ViDropApp {
                 }
                 self.show_toast(format!("❌ {}", err), cx);
             }
+            UiEvent::TunnelStatus(msg) => {
+                self.tunnel_status_msg = Some(msg);
+            }
+            UiEvent::TunnelReady(info) => {
+                self.server_info = info;
+                self.tunnel_starting = false;
+                self.tunnel_status_msg = None;
+                self.show_toast(
+                    "🌐 Đã bật chế độ Internet (HTTPS)! Điện thoại 4G/5G có thể quét mã QR ngay.",
+                    cx,
+                );
+            }
+            UiEvent::TunnelStopped { info, error } => {
+                self.server_info = info;
+                self.tunnel_starting = false;
+                self.tunnel_status_msg = None;
+                if let Some(err) = error {
+                    self.show_toast(format!("⚠️ {}", err), cx);
+                }
+            }
         }
         cx.notify();
     }
@@ -239,26 +277,42 @@ impl ViDropApp {
         }
     }
 
-    fn refresh_token(&mut self, cx: &mut Context<Self>) {
-        match self.state.refresh_token() {
-            Ok(info) => {
-                self.server_info = info;
-                self.active_peer = None;
-                self.shared_files.clear();
-                self.received_files.clear();
-                self.active_transfers.clear();
-                self.show_toast("⚡ Đã làm mới mã QR!", cx);
-            }
-            Err(err) => {
-                self.show_toast(format!("❌ Không thể tạo mã mới: {}", err), cx);
-            }
+    fn toggle_internet_mode(&mut self, cx: &mut Context<Self>) {
+        if self.server_info.is_internet_mode || self.tunnel_starting {
+            self.tunnel_starting = false;
+            self.tunnel_status_msg = None;
+            self.tunnel_manager.stop(&self.state);
+            self.show_toast("📡 Đã tắt chế độ Internet — chuyển về mạng LAN (Wi-Fi)", cx);
+        } else {
+            self.tunnel_starting = true;
+            self.tunnel_status_msg = Some("🌐 Đang khởi tạo đường hầm Cloudflare...".to_string());
+            self.tunnel_manager
+                .start(self.state.clone(), &self.tokio_handle);
+            cx.notify();
         }
     }
 
+    fn refresh_internet_tunnel(&mut self, cx: &mut Context<Self>) {
+        if !self.server_info.is_internet_mode {
+            return;
+        }
+        // Ngắt phiên cũ và tạo đường hầm + link rút gọn mới
+        self.state.disconnect_active_peer();
+        self.active_peer = None;
+        self.shared_files.clear();
+        self.received_files.clear();
+        self.active_transfers.clear();
+        self.tunnel_starting = true;
+        self.tunnel_status_msg = Some("🔄 Đang tạo link Internet mới...".to_string());
+        self.tunnel_manager
+            .start(self.state.clone(), &self.tokio_handle);
+        cx.notify();
+    }
+
     fn copy_link(&mut self, cx: &mut Context<Self>) {
-        let url = self.server_info.url.clone();
-        cx.write_to_clipboard(ClipboardItem::new_string(url));
-        self.show_toast("📋 Đã sao chép liên kết vào Clipboard!", cx);
+        let url = self.server_info.copy_url().to_string();
+        cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
+        self.show_toast(format!("📋 Đã sao chép: {}", url), cx);
     }
 
     fn open_save_directory(&mut self, cx: &mut Context<Self>) {
@@ -553,10 +607,16 @@ impl ViDropApp {
             ("🌙", "Giao diện tối")
         };
 
-        let network_text = format!(
-            "Wi-Fi: {}:{}",
-            self.server_info.local_ip, self.server_info.port
-        );
+        let network_text = if self.server_info.is_internet_mode {
+            "Internet (HTTPS)".to_string()
+        } else if self.tunnel_starting {
+            "Đang mở Internet...".to_string()
+        } else {
+            format!(
+                "Wi-Fi: {}:{}",
+                self.server_info.local_ip, self.server_info.port
+            )
+        };
 
         div()
             .flex()
@@ -912,19 +972,48 @@ impl ViDropApp {
         let border_active = t.border_active;
         let primary = t.primary;
         let save_dir_display = self.server_info.save_dir.clone();
+        let is_internet = self.server_info.is_internet_mode;
+        let is_starting = self.tunnel_starting;
+        let qr_badge_text = if is_internet {
+            "🌐 Internet HTTPS"
+        } else if is_starting {
+            "⏳ Đang kết nối..."
+        } else {
+            "Mạng LAN"
+        };
+        let qr_desc_text = if is_internet {
+            "Quét mã QR hoặc nhập link ngắn bên dưới trên điện thoại (4G/5G/Wi-Fi)"
+        } else {
+            "Quét mã QR hoặc gõ địa chỉ bên dưới trên trình duyệt điện thoại"
+        };
+        let qr_status_text = if let Some(ref msg) = self.tunnel_status_msg {
+            msg.clone()
+        } else {
+            self.server_info.display_address()
+        };
+        let danger = t.danger;
+        let danger_bg = t.danger_soft_bg;
+        let danger_border = t.danger_soft_border;
 
         div()
+            .id("left-panel-scroll")
             .w(px(368.0))
             .flex_shrink_0()
+            .min_h_0()
+            .overflow_y_scroll()
+            .overflow_x_hidden()
             .flex()
             .flex_col()
-            .gap(px(16.0))
+            .gap(px(14.0))
             // Card 1: QR Code
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .flex()
                     .flex_col()
-                    .p(px(20.0))
+                    .p(px(18.0))
                     .rounded(px(16.0))
                     .bg(t.bg_card)
                     .border_1()
@@ -949,13 +1038,25 @@ impl ViDropApp {
                                     .px(px(8.0))
                                     .py(px(3.0))
                                     .rounded(px(6.0))
-                                    .bg(t.badge_live_bg)
+                                    .bg(if is_internet {
+                                        t.primary_soft_bg
+                                    } else {
+                                        t.badge_live_bg
+                                    })
                                     .border_1()
-                                    .border_color(t.badge_live_border)
+                                    .border_color(if is_internet {
+                                        t.primary_soft_border
+                                    } else {
+                                        t.badge_live_border
+                                    })
                                     .text_size(px(11.5))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.badge_live_text)
-                                    .child("Sẵn sàng"),
+                                    .text_color(if is_internet {
+                                        t.primary
+                                    } else {
+                                        t.badge_live_text
+                                    })
+                                    .child(qr_badge_text),
                             ),
                     )
                     // Desc
@@ -964,7 +1065,7 @@ impl ViDropApp {
                             .text_size(px(12.5))
                             .text_color(t.text_muted)
                             .mb(px(14.0))
-                            .child("Quét mã bằng Camera điện thoại để yêu cầu kết nối"),
+                            .child(qr_desc_text),
                     )
                     // QR Box (always white background for high-contrast scanning)
                     .child(
@@ -989,74 +1090,141 @@ impl ViDropApp {
                     // QR Toolbar
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .flex()
                             .items_center()
                             .gap(px(8.0))
                             .child(
                                 div()
+                                    .id("qr-address-pill")
                                     .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
                                     .h(px(38.0))
-                                    .px(px(12.0))
+                                    .px(px(10.0))
                                     .rounded(px(12.0))
                                     .bg(t.bg_card_sub)
                                     .border_1()
-                                    .border_color(t.border)
+                                    .border_color(if is_internet {
+                                        t.primary_soft_border
+                                    } else {
+                                        t.border
+                                    })
                                     .flex()
                                     .items_center()
                                     .gap(px(8.0))
-                                    .child(div().size(px(8.0)).rounded_full().bg(t.success))
-                                    .child(
-                                        div()
-                                            .text_size(px(12.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(t.text_muted)
-                                            .child("Mã QR luôn sẵn sàng"),
-                                    ),
-                            )
-                            // Refresh QR Button
-                            .child(
-                                div()
-                                    .id("btn-refresh-qr")
-                                    .size(px(38.0))
-                                    .rounded(px(12.0))
-                                    .bg(t.primary)
-                                    .text_color(gpui::white())
-                                    .text_size(px(16.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
                                     .cursor_pointer()
-                                    .hover(move |s| s.bg(primary_hover))
-                                    .on_click(cx.listener(|view, _, _, cx| {
-                                        view.refresh_token(cx);
-                                    }))
-                                    .child("↻"),
-                            )
-                            // Copy Link Button
-                            .child(
-                                div()
-                                    .id("btn-copy-link")
-                                    .size(px(38.0))
-                                    .rounded(px(12.0))
-                                    .bg(t.btn_outline_bg)
-                                    .border_1()
-                                    .border_color(t.border)
-                                    .text_color(t.text_main)
-                                    .text_size(px(15.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .hover(move |s| {
-                                        s.bg(outline_hover)
-                                            .border_color(border_active)
-                                            .text_color(primary)
-                                    })
+                                    .hover(move |s| s.border_color(border_active))
                                     .on_click(cx.listener(|view, _, _, cx| {
                                         view.copy_link(cx);
                                     }))
-                                    .child("📋"),
-                            ),
+                                    .child(
+                                        div()
+                                            .size(px(8.0))
+                                            .flex_shrink_0()
+                                            .rounded_full()
+                                            .bg(if is_internet { t.primary } else { t.success }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(if is_starting {
+                                                t.text_muted
+                                            } else if is_internet {
+                                                t.primary
+                                            } else {
+                                                t.text_main
+                                            })
+                                            .truncate()
+                                            .child(qr_status_text),
+                                    ),
+                            )
+                            // Chỉ hiện nút làm mới link khi đang ở chế độ Internet
+                            .when(is_internet, |el| {
+                                el.child(
+                                    div()
+                                        .id("btn-refresh-qr")
+                                        .size(px(38.0))
+                                        .flex_shrink_0()
+                                        .rounded(px(12.0))
+                                        .bg(t.primary)
+                                        .text_color(gpui::white())
+                                        .text_size(px(16.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(primary_hover))
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.refresh_internet_tunnel(cx);
+                                        }))
+                                        .child("↻"),
+                                )
+                            }),
+                    )
+                    // Internet Mode (Cloudflare Quick Tunnel) Toggle Button
+                    .child(
+                        div()
+                            .id("btn-toggle-internet")
+                            .mt(px(10.0))
+                            .w_full()
+                            .py(px(8.0))
+                            .px(px(12.0))
+                            .rounded(px(10.0))
+                            .border_1()
+                            .bg(if is_internet {
+                                danger_bg
+                            } else if is_starting {
+                                t.primary_soft_bg
+                            } else {
+                                t.btn_outline_bg
+                            })
+                            .border_color(if is_internet {
+                                danger_border
+                            } else if is_starting {
+                                t.primary_soft_border
+                            } else {
+                                t.border
+                            })
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if is_internet {
+                                danger
+                            } else if is_starting {
+                                primary
+                            } else {
+                                t.text_main
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(6.0))
+                            .cursor_pointer()
+                            .hover(move |s| {
+                                if is_internet {
+                                    s.bg(danger).text_color(gpui::white())
+                                } else {
+                                    s.bg(outline_hover)
+                                        .border_color(border_active)
+                                        .text_color(primary)
+                                }
+                            })
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.toggle_internet_mode(cx);
+                            }))
+                            .child(if is_internet {
+                                "🛑 Tắt chế độ Internet (Quay về LAN)"
+                            } else if is_starting {
+                                "⏳ Đang mở đường hầm Internet... (Bấm để hủy)"
+                            } else {
+                                "🌐 Bật chế độ Internet (Gửi khác mạng Wi-Fi)"
+                            }),
                     ),
             )
             // Card 2: Save Directory Info

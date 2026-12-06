@@ -3,8 +3,10 @@ use chrono::Local;
 use qrcode::{Color, QrCode};
 use rand::{Rng, distributions::Alphanumeric};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, RwLock};
+use std::time::Instant;
 use tokio::sync::{broadcast, oneshot};
 
 #[derive(Clone, Debug)]
@@ -38,6 +40,45 @@ pub struct ServerInfo {
     pub url: String,
     pub qr_matrix: QrMatrix,
     pub save_dir: String,
+    pub is_internet_mode: bool,
+    pub public_url: Option<String>,
+    pub short_url: Option<String>,
+}
+
+impl ServerInfo {
+    /// Link ngắn gọn nhất để người dùng copy hoặc gửi tin nhắn
+    pub fn copy_url(&self) -> &str {
+        self.short_url.as_deref().unwrap_or(&self.url)
+    }
+
+    /// Chuỗi ngắn gọn để hiển thị trực tiếp trên giao diện (dễ gõ tay trên điện thoại)
+    pub fn display_address(&self) -> String {
+        if let Some(ref s) = self.short_url {
+            s.trim_start_matches("https://")
+                .trim_start_matches("http://")
+                .to_string()
+        } else if let Some(ref p) = self.public_url {
+            p.trim_start_matches("https://")
+                .trim_start_matches("http://")
+                .to_string()
+        } else {
+            format!("{}:{}", self.local_ip, self.port)
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct ChunkedUploadSession {
+    pub transfer_id: String,
+    pub raw_filename: String,
+    pub final_filename: String,
+    pub destination_path: PathBuf,
+    pub received_bytes: u64,
+    pub total_size: u64,
+    pub started_at: Instant,
+    pub last_emit: Instant,
+    pub window_bytes: u64,
+    pub smoothed_speed: f64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -130,12 +171,19 @@ pub enum UiEvent {
         stage: String,
     },
     UpdateFailed(String),
+    TunnelStatus(String),
+    TunnelReady(ServerInfo),
+    TunnelStopped {
+        info: ServerInfo,
+        error: Option<String>,
+    },
 }
 
 pub struct AppState {
-    pub token: RwLock<String>,
     pub port: u16,
-    pub local_ip: String,
+    pub local_ip: RwLock<String>,
+    pub tunnel_url: RwLock<Option<String>>,
+    pub short_url: RwLock<Option<String>>,
     pub save_dir: RwLock<PathBuf>,
     pub received_files: RwLock<Vec<ReceivedFile>>,
     pub ui_tx: Sender<UiEvent>,
@@ -143,16 +191,17 @@ pub struct AppState {
     pub active_peer: RwLock<Option<ConnectedPeer>>,
     pub pending_pair: Mutex<Option<(String, String, oneshot::Sender<bool>)>>,
     pub shared_to_mobile: RwLock<Vec<SharedFileForMobile>>,
+    pub chunked_uploads: Mutex<HashMap<String, ChunkedUploadSession>>,
 }
 
 impl AppState {
     pub fn new(ui_tx: Sender<UiEvent>, port: u16, local_ip: String, save_dir: PathBuf) -> Self {
-        let token = generate_random_token();
         let (mobile_tx, _) = broadcast::channel(64);
         Self {
-            token: RwLock::new(token),
             port,
-            local_ip,
+            local_ip: RwLock::new(local_ip),
+            tunnel_url: RwLock::new(None),
+            short_url: RwLock::new(None),
             save_dir: RwLock::new(save_dir),
             received_files: RwLock::new(Vec::new()),
             ui_tx,
@@ -160,6 +209,7 @@ impl AppState {
             active_peer: RwLock::new(None),
             pending_pair: Mutex::new(None),
             shared_to_mobile: RwLock::new(Vec::new()),
+            chunked_uploads: Mutex::new(HashMap::new()),
         }
     }
 
@@ -172,55 +222,64 @@ impl AppState {
     }
 
     pub fn get_server_info(&self) -> Result<ServerInfo, String> {
-        let token = self.token.read().unwrap().clone();
-        let url = format!("http://{}:{}/?token={}", self.local_ip, self.port, token);
+        let local_ip = self.local_ip.read().unwrap().clone();
+        let public_url = self.tunnel_url.read().unwrap().clone();
+        let short_url = self.short_url.read().unwrap().clone();
+        let (url, is_internet_mode) = if let Some(ref base) = public_url {
+            (base.trim_end_matches('/').to_string(), true)
+        } else {
+            (format!("http://{}:{}", local_ip, self.port), false)
+        };
         let qr_matrix = QrMatrix::from_url(&url)?;
         let save_dir = self.save_dir.read().unwrap().to_string_lossy().to_string();
 
         Ok(ServerInfo {
-            local_ip: self.local_ip.clone(),
+            local_ip,
             port: self.port,
             url,
             qr_matrix,
             save_dir,
+            is_internet_mode,
+            public_url,
+            short_url,
         })
     }
 
-    pub fn refresh_token(&self) -> Result<ServerInfo, String> {
-        // Ngắt kết nối và reset toàn bộ trạng thái phiên hiện tại khi tạo token mới
-        self.disconnect_active_peer();
-
-        let new_token = generate_random_token();
+    pub fn set_tunnel_url(
+        &self,
+        public_url: Option<String>,
+        short_url: Option<String>,
+    ) -> Result<ServerInfo, String> {
         {
-            let mut token_lock = self.token.write().unwrap();
-            *token_lock = new_token.clone();
+            let mut lock = self.tunnel_url.write().unwrap();
+            *lock = public_url;
         }
-
-        let url = format!(
-            "http://{}:{}/?token={}",
-            self.local_ip, self.port, new_token
-        );
-        let qr_matrix = QrMatrix::from_url(&url)?;
-        let save_dir = self.save_dir.read().unwrap().to_string_lossy().to_string();
-
-        let info = ServerInfo {
-            local_ip: self.local_ip.clone(),
-            port: self.port,
-            url,
-            qr_matrix,
-            save_dir,
-        };
-
-        self.emit(UiEvent::TokenRefreshed(info.clone()));
-        Ok(info)
+        {
+            let mut short_lock = self.short_url.write().unwrap();
+            *short_lock = short_url;
+        }
+        self.get_server_info()
     }
 
-    pub fn is_token_valid(&self, query_token: Option<&str>) -> bool {
-        let current_token = self.token.read().unwrap();
-        if let Some(t) = query_token {
-            return t == *current_token;
+    pub fn check_and_update_local_ip(&self) -> Option<ServerInfo> {
+        let detected = local_ip_address::local_ip().ok()?.to_string();
+        let changed = {
+            let mut ip_lock = self.local_ip.write().unwrap();
+            if *ip_lock != detected {
+                *ip_lock = detected;
+                true
+            } else {
+                false
+            }
+        };
+
+        if changed {
+            if let Ok(info) = self.get_server_info() {
+                self.emit(UiEvent::TokenRefreshed(info.clone()));
+                return Some(info);
+            }
         }
-        false
+        None
     }
 
     pub fn is_active_session(&self, session_id: &str) -> bool {
@@ -247,6 +306,10 @@ impl AppState {
         {
             let mut received = self.received_files.write().unwrap();
             received.clear();
+        }
+        {
+            let mut chunked = self.chunked_uploads.lock().unwrap();
+            chunked.clear();
         }
         self.emit(UiEvent::SharedFilesUpdated(Vec::new()));
         self.emit(UiEvent::ReceivedFilesReset);

@@ -4,6 +4,7 @@ mod config;
 mod server;
 mod state;
 mod theme;
+mod tunnel;
 mod ui;
 mod updater;
 
@@ -57,6 +58,7 @@ fn main() {
 
     let (ui_tx, ui_rx) = async_channel::unbounded::<UiEvent>();
     let app_state = Arc::new(AppState::new(ui_tx, port, local_ip, save_dir));
+    let tunnel_manager = Arc::new(tunnel::TunnelManager::new());
 
     // Khởi chạy Tokio runtime nền cho Axum HTTP Server & kiểm tra cập nhật
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -79,6 +81,17 @@ fn main() {
         }
     });
 
+    // Tự động theo dõi thay đổi địa chỉ IP Wi-Fi LAN mỗi 5 giây
+    let state_for_ip = app_state.clone();
+    rt.spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
+        interval.tick().await; // bỏ qua tick đầu tiên ngay lúc khởi động
+        loop {
+            interval.tick().await;
+            let _ = state_for_ip.check_and_update_local_ip();
+        }
+    });
+
     // Tự động kiểm tra bản cập nhật mới từ GitHub sau 3 giây khi khởi động
     let state_for_updater = app_state.clone();
     rt.spawn(async move {
@@ -91,6 +104,8 @@ fn main() {
     });
 
     // Chạy ứng dụng giao diện native GPUI
+    let state_for_app = app_state.clone();
+    let tunnel_for_app = tunnel_manager.clone();
     Application::new().run(move |cx: &mut App| {
         cx.bind_keys([KeyBinding::new("cmd-w", CloseWindow, None)]);
         cx.on_window_closed(|cx| {
@@ -111,10 +126,11 @@ fn main() {
             ..Default::default()
         };
 
-        let state_for_ui = app_state.clone();
+        let state_for_ui = state_for_app.clone();
         let rx_for_ui = ui_rx.clone();
         let handle_for_ui = tokio_handle.clone();
         let config_for_ui = app_config.clone();
+        let tunnel_for_ui = tunnel_for_app.clone();
 
         cx.open_window(options, move |window, cx| {
             cx.new(|cx| {
@@ -123,6 +139,7 @@ fn main() {
                     rx_for_ui,
                     handle_for_ui,
                     config_for_ui,
+                    tunnel_for_ui,
                     window,
                     cx,
                 )
@@ -133,6 +150,7 @@ fn main() {
         cx.activate(true);
     });
 
-    // Giữ Tokio runtime sống cho đến khi GPUI thoát
+    // Dừng Cloudflare Tunnel (nếu đang bật) trước khi thoát
+    tunnel_manager.stop(&app_state);
     drop(rt);
 }

@@ -526,7 +526,7 @@
         <div class="brand-icon">⚡</div>
         <div>
           <div class="brand-title">Vi Drop</div>
-          <div class="brand-subtitle">Truyền file P2P qua Wi-Fi</div>
+          <div class="brand-subtitle" id="brandSubtitle">Truyền file P2P qua Wi-Fi</div>
         </div>
       </div>
       <div class="badge-live">
@@ -668,22 +668,12 @@
     </div>
 
     <!-- Footer -->
-    <div class="footer">
+    <div class="footer" id="footerText">
       Vi Drop P2P • Mã hóa trực tiếp nội bộ mạng LAN
     </div>
   </div>
 
   <script>
-    const urlParams = new URLSearchParams(window.location.search);
-    const token = urlParams.get('token') || '';
-
-    // Khi quét mã QR mới (token khác với token phiên trước), xóa session cũ để yêu cầu kết nối lại từ đầu
-    const savedToken = localStorage.getItem('vidrop_token');
-    if (token && savedToken !== token) {
-      localStorage.removeItem('vidrop_session_id');
-      localStorage.setItem('vidrop_token', token);
-    }
-
     let currentSessionId = localStorage.getItem('vidrop_session_id') || '';
     let currentClientName = localStorage.getItem('vidrop_client_name') || '';
 
@@ -753,6 +743,13 @@
       detectedDevice = detectDeviceName();
       deviceInfoLabel.innerText = detectedDevice;
 
+      if (window.location.protocol === 'https:') {
+        const sub = document.getElementById('brandSubtitle');
+        const foot = document.getElementById('footerText');
+        if (sub) sub.innerText = 'Truyền file qua Internet (HTTPS)';
+        if (foot) foot.innerText = 'Vi Drop • Kết nối mã hóa HTTPS qua Cloudflare Tunnel';
+      }
+
       if (currentClientName) {
         clientNameInput.value = currentClientName;
       }
@@ -765,7 +762,7 @@
       if (currentSessionId) {
         // Try resuming existing session
         try {
-          const resp = await fetch(`/session-status?token=${encodeURIComponent(token)}&session_id=${encodeURIComponent(currentSessionId)}`);
+          const resp = await fetch(`/session-status?session_id=${encodeURIComponent(currentSessionId)}`);
           const data = await resp.json();
           if (data.connected) {
             enterConnectedView(data.client_name || currentClientName);
@@ -782,7 +779,7 @@
 
       // Check if computer is currently busy with another device
       try {
-        const resp = await fetch(`/check-peer?token=${encodeURIComponent(token)}`);
+        const resp = await fetch(`/check-peer`);
         const data = await resp.json();
         if (data.busy) {
           alertBusy.style.display = 'flex';
@@ -862,7 +859,7 @@
       btnRequestPair.innerHTML = '<span>Đang chờ máy tính chấp nhận...</span>';
 
       try {
-        const resp = await fetch(`/pair-request?token=${encodeURIComponent(token)}`, {
+        const resp = await fetch(`/pair-request`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -904,9 +901,9 @@
 
     function startSseStream() {
       stopSseStream();
-      if (!currentSessionId || !token) return;
+      if (!currentSessionId) return;
 
-      const sseUrl = `/events?token=${encodeURIComponent(token)}&session_id=${encodeURIComponent(currentSessionId)}`;
+      const sseUrl = `/events?session_id=${encodeURIComponent(currentSessionId)}`;
       const es = new EventSource(sseUrl);
       eventSource = es;
 
@@ -956,7 +953,7 @@
     async function handleDisconnect() {
       if (!confirm('Bạn có chắc muốn rời phiên kết nối với máy tính?')) return;
       try {
-        await fetch(`/disconnect-session?token=${encodeURIComponent(token)}&session_id=${encodeURIComponent(currentSessionId)}`, {
+        await fetch(`/disconnect-session?session_id=${encodeURIComponent(currentSessionId)}`, {
           method: 'POST'
         });
       } catch (e) {}
@@ -995,7 +992,7 @@
       receiveBadge.innerText = files.length;
 
       pcSharedList.innerHTML = files.map(f => {
-        const downloadUrl = `/download-file/${encodeURIComponent(f.id)}?token=${encodeURIComponent(token)}&session_id=${encodeURIComponent(currentSessionId)}`;
+        const downloadUrl = `/download-file/${encodeURIComponent(f.id)}?session_id=${encodeURIComponent(currentSessionId)}`;
         return `
           <div class="file-item">
             <div class="file-item-left">
@@ -1079,9 +1076,77 @@
       }
     });
 
+    // Ngưỡng chia mảnh 20 MB để vượt giới hạn 100 MB/request của Cloudflare Quick Tunnel
+    const CHUNK_SIZE = 20 * 1024 * 1024;
+
+    function uploadSingleChunkXhr(url, blob, onProgress) {
+      return new Promise((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', url, true);
+        xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+
+        xhr.upload.onprogress = (ev) => {
+          if (ev.lengthComputable && onProgress) {
+            onProgress(ev.loaded);
+          }
+        };
+
+        xhr.onload = () => {
+          if (xhr.status >= 200 && xhr.status < 300) {
+            resolve(xhr.responseText);
+          } else {
+            reject(new Error(xhr.responseText || `Mã lỗi: ${xhr.status}`));
+          }
+        };
+
+        xhr.onerror = () => {
+          reject(new Error('Mất kết nối tới máy tính trong quá trình gửi file.'));
+        };
+
+        xhr.send(blob);
+      });
+    }
+
+    function uploadBatchMultipartXhr(files, onProgress) {
+      return new Promise((resolve, reject) => {
+        const formData = new FormData();
+        for (let i = 0; i < files.length; i++) {
+          formData.append('files', files[i]);
+        }
+
+        const fileSizes = files.map(f => f.size).join(',');
+        const xhr = new XMLHttpRequest();
+        xhr.open(
+          'POST',
+          `/upload?session_id=${encodeURIComponent(currentSessionId)}&sizes=${encodeURIComponent(fileSizes)}`,
+          true
+        );
+
+        xhr.upload.onprogress = (ev) => {
+          if (ev.lengthComputable && onProgress) {
+            onProgress(ev.loaded);
+          }
+        };
+
+        xhr.onload = () => {
+          if (xhr.status >= 200 && xhr.status < 300) {
+            resolve(xhr.responseText);
+          } else {
+            reject(new Error(xhr.responseText || `Mã lỗi: ${xhr.status}`));
+          }
+        };
+
+        xhr.onerror = () => {
+          reject(new Error('Không thể kết nối tới máy tính. Vui lòng kiểm tra lại kết nối mạng.'));
+        };
+
+        xhr.send(formData);
+      });
+    }
+
     async function startUpload() {
       if (selectedFiles.length === 0) return;
-      if (!token || !currentSessionId) {
+      if (!currentSessionId) {
         alertError.style.display = 'flex';
         alertErrorText.innerText = 'Phiên làm việc chưa được kết nối hoặc đã hết hạn.';
         return;
@@ -1093,78 +1158,99 @@
       progressBox.style.display = 'block';
       progressBar.style.width = '0%';
       progressPercent.innerText = '0%';
+      progressSpeed.innerText = '-- MB/s';
       btnUpload.innerHTML = '<span>Đang truyền file...</span>';
 
-      const formData = new FormData();
-      for (let i = 0; i < selectedFiles.length; i++) {
-        formData.append('files', selectedFiles[i]);
-      }
-
-      const fileSizes = selectedFiles.map(f => f.size).join(',');
-      const xhr = new XMLHttpRequest();
-      xhr.open(
-        'POST',
-        `/upload?token=${encodeURIComponent(token)}&session_id=${encodeURIComponent(currentSessionId)}&sizes=${encodeURIComponent(fileSizes)}`,
-        true
-      );
-
-      let startTime = Date.now();
+      const totalBytesAll = selectedFiles.reduce((acc, f) => acc + (f.size || 0), 0);
+      let completedBytes = 0;
       let prevLoaded = 0;
-      let prevTime = startTime;
+      let prevTime = Date.now();
 
-      xhr.upload.onprogress = (event) => {
-        if (event.lengthComputable) {
-          const percent = Math.round((event.loaded / event.total) * 100);
-          progressBar.style.width = percent + '%';
-          progressPercent.innerText = percent + '%';
-          progressLoaded.innerText = `${formatBytes(event.loaded)} / ${formatBytes(event.total)}`;
+      const updateOverallProgress = (currentLoaded) => {
+        const loaded = Math.min(totalBytesAll, currentLoaded);
+        const percent = totalBytesAll > 0 ? Math.round((loaded / totalBytesAll) * 100) : 100;
+        progressBar.style.width = percent + '%';
+        progressPercent.innerText = percent + '%';
+        progressLoaded.innerText = `${formatBytes(loaded)} / ${formatBytes(totalBytesAll)}`;
 
-          const now = Date.now();
-          const timeDiff = (now - prevTime) / 1000;
-          if (timeDiff >= 0.5) {
-            const bytesDiff = event.loaded - prevLoaded;
-            const speed = bytesDiff / timeDiff; // bytes/sec
+        const now = Date.now();
+        const timeDiff = (now - prevTime) / 1000;
+        if (timeDiff >= 0.4) {
+          const bytesDiff = loaded - prevLoaded;
+          if (bytesDiff >= 0) {
+            const speed = bytesDiff / timeDiff;
             progressSpeed.innerText = `${formatBytes(speed)}/s`;
-            prevLoaded = event.loaded;
-            prevTime = now;
+          }
+          prevLoaded = loaded;
+          prevTime = now;
+        }
+      };
+
+      const isHttpsTunnel = window.location.protocol === 'https:';
+      const needsChunking = isHttpsTunnel
+        ? (totalBytesAll > CHUNK_SIZE)
+        : selectedFiles.some(f => f.size > CHUNK_SIZE);
+
+      try {
+        if (!needsChunking) {
+          // Tất cả file nhỏ gọn -> gửi 1 request multipart nhanh nhất
+          await uploadBatchMultipartXhr(selectedFiles, (loaded) => {
+            updateOverallProgress(loaded);
+          });
+        } else {
+          // Gửi từng file: file > 20MB tự chia mảnh 20MB qua /upload-chunk (vượt giới hạn 100MB Cloudflare)
+          for (let i = 0; i < selectedFiles.length; i++) {
+            const file = selectedFiles[i];
+            if (file.size <= CHUNK_SIZE) {
+              const baseOffset = completedBytes;
+              await uploadBatchMultipartXhr([file], (loaded) => {
+                updateOverallProgress(baseOffset + Math.min(loaded, file.size));
+              });
+              completedBytes += file.size;
+              updateOverallProgress(completedBytes);
+            } else {
+              const uploadId = `${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+              const totalChunks = Math.ceil(file.size / CHUNK_SIZE);
+
+              for (let chunkIdx = 0; chunkIdx < totalChunks; chunkIdx++) {
+                const start = chunkIdx * CHUNK_SIZE;
+                const end = Math.min(start + CHUNK_SIZE, file.size);
+                const chunkBlob = file.slice(start, end);
+                const chunkUrl =
+                  `/upload-chunk?session_id=${encodeURIComponent(currentSessionId)}` +
+                  `&upload_id=${encodeURIComponent(uploadId)}` +
+                  `&filename=${encodeURIComponent(file.name)}` +
+                  `&chunk_index=${chunkIdx}` +
+                  `&total_chunks=${totalChunks}` +
+                  `&total_size=${file.size}`;
+
+                const baseOffset = completedBytes;
+                await uploadSingleChunkXhr(chunkUrl, chunkBlob, (chunkLoaded) => {
+                  updateOverallProgress(baseOffset + Math.min(chunkLoaded, chunkBlob.size));
+                });
+                completedBytes += chunkBlob.size;
+                updateOverallProgress(completedBytes);
+              }
+            }
           }
         }
-      };
 
-      xhr.onload = () => {
-        if (xhr.status >= 200 && xhr.status < 300) {
-          progressBar.style.width = '100%';
-          progressPercent.innerText = '100%';
-          alertSuccess.style.display = 'flex';
-          fileInput.value = '';
-          selectedFiles = [];
-          btnUpload.innerHTML = `
-            <span>Gửi thêm file</span>
-            <svg width="18" height="18" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M14 5l7 7m0 0l-7 7m7-7H3" />
-            </svg>
-          `;
-          renderFileList();
-        } else {
-          let errDetail = 'Lỗi truyền file';
-          try {
-            errDetail = xhr.responseText || `Mã lỗi: ${xhr.status}`;
-          } catch(e) {}
-          alertError.style.display = 'flex';
-          alertErrorText.innerText = `❌ ${errDetail}`;
-          btnUpload.disabled = false;
-          btnUpload.innerHTML = `
-            <span>Thử gửi lại</span>
-            <svg width="18" height="18" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
-            </svg>
-          `;
-        }
-      };
-
-      xhr.onerror = () => {
+        progressBar.style.width = '100%';
+        progressPercent.innerText = '100%';
+        progressLoaded.innerText = `${formatBytes(totalBytesAll)} / ${formatBytes(totalBytesAll)}`;
+        alertSuccess.style.display = 'flex';
+        fileInput.value = '';
+        selectedFiles = [];
+        btnUpload.innerHTML = `
+          <span>Gửi thêm file</span>
+          <svg width="18" height="18" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M14 5l7 7m0 0l-7 7m7-7H3" />
+          </svg>
+        `;
+        renderFileList();
+      } catch (err) {
         alertError.style.display = 'flex';
-        alertErrorText.innerText = 'Không thể kết nối tới máy tính. Vui lòng kiểm tra kết nối Wi-Fi cùng mạng LAN.';
+        alertErrorText.innerText = `❌ ${err.message || err}`;
         btnUpload.disabled = false;
         btnUpload.innerHTML = `
           <span>Thử gửi lại</span>
@@ -1172,9 +1258,7 @@
             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
           </svg>
         `;
-      };
-
-      xhr.send(formData);
+      }
     }
 
     // Start on page load

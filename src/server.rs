@@ -1,7 +1,7 @@
 use crate::state::{
-    AppState, ConnectedPeer, IncomingTransfer, MobileSseEvent, PairRequestEvent, PairRequestInput,
-    ReceivedFile, UiEvent, current_date_folder_name, format_size, generate_random_token,
-    percent_encode, sanitize_filename,
+    AppState, ChunkedUploadSession, ConnectedPeer, IncomingTransfer, MobileSseEvent,
+    PairRequestEvent, PairRequestInput, ReceivedFile, UiEvent, current_date_folder_name,
+    format_size, generate_random_token, percent_encode, sanitize_filename,
 };
 use axum::{
     Router,
@@ -18,6 +18,7 @@ use axum::{
     routing::{get, post},
 };
 use chrono::Local;
+use futures_util::StreamExt;
 use futures_util::stream::{self, Stream};
 use serde::Deserialize;
 use std::convert::Infallible;
@@ -30,21 +31,24 @@ use tower_http::cors::CorsLayer;
 const MOBILE_HTML: &str = include_str!("mobile.html");
 
 #[derive(Deserialize)]
-struct AuthQuery {
-    token: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct AuthSessionQuery {
-    token: Option<String>,
+struct SessionQuery {
     session_id: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct UploadQuery {
-    token: Option<String>,
     session_id: Option<String>,
     sizes: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ChunkUploadQuery {
+    session_id: Option<String>,
+    upload_id: String,
+    filename: String,
+    chunk_index: usize,
+    total_chunks: usize,
+    total_size: u64,
 }
 
 /// RAII guard đảm bảo luôn phát sự kiện UploadFinished kể cả khi kết nối bị ngắt giữa chừng
@@ -89,62 +93,19 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/upload",
             post(handle_upload).layer(DefaultBodyLimit::disable()),
         )
+        .route(
+            "/upload-chunk",
+            post(handle_upload_chunk).layer(DefaultBodyLimit::disable()),
+        )
         .layer(CorsLayer::permissive())
         .with_state(state)
 }
 
-async fn handle_web_root(
-    Query(query): Query<AuthQuery>,
-    State(state): State<Arc<AppState>>,
-) -> impl IntoResponse {
-    if !state.is_token_valid(query.token.as_deref()) {
-        let expired_html = r#"<!DOCTYPE html>
-<html lang="vi">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Mã QR không hợp lệ - Vi Drop</title>
-  <style>
-    body { background: #0f172a; color: #f8fafc; font-family: -apple-system, sans-serif; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; padding: 20px; text-align: center; }
-    .card { background: #1e293b; border: 1px solid #334155; border-radius: 16px; padding: 2rem; max-width: 420px; box-shadow: 0 10px 25px rgba(0,0,0,0.5); }
-    h1 { color: #f87171; font-size: 1.4rem; margin-bottom: 0.75rem; }
-    p { color: #94a3b8; font-size: 0.95rem; line-height: 1.5; }
-    .icon { font-size: 3.5rem; margin-bottom: 1rem; }
-    .badge { display: inline-block; background: rgba(239, 68, 68, 0.2); border: 1px solid rgba(239, 68, 68, 0.4); color: #fca5a5; padding: 0.3rem 0.8rem; border-radius: 9999px; font-size: 0.8rem; margin-bottom: 1rem; }
-  </style>
-</head>
-<body>
-  <div class="card">
-    <div class="icon">❌</div>
-    <div class="badge">Mã QR không khớp</div>
-    <h1>Liên kết không hợp lệ</h1>
-    <p>Mã QR hoặc liên kết truy cập này không khớp với mã hiện tại trên màn hình máy tính.</p>
-    <p style="margin-top: 1rem; color: #38bdf8; font-weight: 500;">Vui lòng quét lại mã QR mới hiển thị trên ứng dụng Vi Drop máy tính.</p>
-  </div>
-</body>
-</html>"#;
-        return (StatusCode::FORBIDDEN, Html(expired_html.to_string()));
-    }
-
+async fn handle_web_root() -> impl IntoResponse {
     (StatusCode::OK, Html(MOBILE_HTML.to_string()))
 }
 
-async fn handle_check_peer(
-    Query(query): Query<AuthQuery>,
-    State(state): State<Arc<AppState>>,
-) -> impl IntoResponse {
-    let is_valid = state.is_token_valid(query.token.as_deref());
-    if !is_valid {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(serde_json::json!({
-                "valid": false,
-                "busy": false,
-                "message": "Mã QR đã hết hạn hoặc không hợp lệ"
-            })),
-        );
-    }
-
+async fn handle_check_peer(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let active = state.active_peer.read().unwrap();
     if let Some(peer) = active.as_ref() {
         (
@@ -169,18 +130,9 @@ async fn handle_check_peer(
 }
 
 async fn handle_pair_request(
-    Query(query): Query<AuthQuery>,
     State(state): State<Arc<AppState>>,
     Json(payload): Json<PairRequestInput>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
-    if !state.is_token_valid(query.token.as_deref()) {
-        return Err((
-            StatusCode::FORBIDDEN,
-            "Mã QR hoặc liên kết không hợp lệ. Vui lòng quét lại mã hiển thị trên máy tính."
-                .to_string(),
-        ));
-    }
-
     let client_name = payload.client_name.trim().to_string();
     if client_name.is_empty() {
         return Err((
@@ -213,6 +165,13 @@ async fn handle_pair_request(
 
     {
         let mut pending = state.pending_pair.lock().unwrap();
+        if pending.is_some() {
+            return Err((
+                StatusCode::TOO_MANY_REQUESTS,
+                "Đang có yêu cầu kết nối khác chờ máy tính phê duyệt. Vui lòng thử lại sau ít giây."
+                    .to_string(),
+            ));
+        }
         *pending = Some((request_id.clone(), client_name.clone(), tx));
     }
 
@@ -285,7 +244,7 @@ async fn handle_pair_request(
 }
 
 async fn handle_session_status(
-    Query(query): Query<AuthSessionQuery>,
+    Query(query): Query<SessionQuery>,
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
     let session_id = query.session_id.as_deref().unwrap_or("");
@@ -332,15 +291,14 @@ enum SseStreamState {
 
 /// Luồng Server-Sent Events (SSE) gửi cập nhật tức thì từ máy tính xuống điện thoại (không polling)
 async fn handle_mobile_events(
-    Query(query): Query<AuthSessionQuery>,
+    Query(query): Query<SessionQuery>,
     State(state): State<Arc<AppState>>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let session_id = query.session_id.unwrap_or_default();
-    let token_ok = state.is_token_valid(query.token.as_deref());
     let session_ok = state.is_active_session(&session_id);
 
     // Đăng ký broadcast receiver TRƯỚC khi đọc danh sách ban đầu để tránh lỡ sự kiện
-    let initial_state = if token_ok && session_ok {
+    let initial_state = if session_ok {
         let rx = state.mobile_tx.subscribe();
         SseStreamState::InitValid {
             state: state.clone(),
@@ -460,7 +418,7 @@ async fn handle_mobile_events(
 }
 
 async fn handle_disconnect_session(
-    Query(query): Query<AuthSessionQuery>,
+    Query(query): Query<SessionQuery>,
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
     let session_id = query.session_id.as_deref().unwrap_or("");
@@ -489,13 +447,6 @@ async fn handle_upload(
     State(state): State<Arc<AppState>>,
     mut multipart: Multipart,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
-    if !state.is_token_valid(query.token.as_deref()) {
-        return Err((
-            StatusCode::FORBIDDEN,
-            "Phiên làm việc đã hết hạn hoặc token không hợp lệ. Vui lòng quét lại mã QR trên máy tính.".to_string(),
-        ));
-    }
-
     let session_id = query.session_id.as_deref().unwrap_or("");
     if !state.is_active_session(session_id) {
         return Err((
@@ -667,18 +618,231 @@ async fn handle_upload(
     })))
 }
 
-async fn handle_download_file(
-    AxumPath(file_id): AxumPath<String>,
-    Query(query): Query<AuthSessionQuery>,
+/// Nhận từng mảnh file (Chunked Upload ~20MB/mảnh) để gửi mượt file dung lượng lớn (vài GB) qua Cloudflare Tunnel
+async fn handle_upload_chunk(
+    Query(query): Query<ChunkUploadQuery>,
     State(state): State<Arc<AppState>>,
-) -> Result<Response, (StatusCode, String)> {
-    if !state.is_token_valid(query.token.as_deref()) {
+    body: Body,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let session_id = query.session_id.as_deref().unwrap_or("");
+    if !state.is_active_session(session_id) {
         return Err((
             StatusCode::FORBIDDEN,
-            "Token không hợp lệ hoặc đã hết hạn".to_string(),
+            "Thiết bị chưa được kết nối hoặc đã bị máy tính ngắt kết nối.".to_string(),
         ));
     }
 
+    if query.total_chunks == 0 || query.chunk_index >= query.total_chunks {
+        return Err((StatusCode::BAD_REQUEST, "Thông số chunk không hợp lệ.".to_string()));
+    }
+
+    // Lấy hoặc khởi tạo phiên upload cho file này
+    let (destination_path, transfer_id, raw_filename) = if query.chunk_index == 0 {
+        let base_dir = state.save_dir.read().unwrap().clone();
+        let daily_dir = base_dir.join(current_date_folder_name());
+        tokio::fs::create_dir_all(&daily_dir).await.map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Không thể tạo thư mục lưu theo ngày: {}", e),
+            )
+        })?;
+
+        let raw_name = if query.filename.trim().is_empty() {
+            "unnamed_file".to_string()
+        } else {
+            query.filename.clone()
+        };
+        let final_name = sanitize_filename(&raw_name);
+        let dest = daily_dir.join(&final_name);
+        let tid = generate_random_token()[0..10].to_string();
+
+        let now = Instant::now();
+        {
+            let mut map = state.chunked_uploads.lock().unwrap();
+            map.insert(
+                query.upload_id.clone(),
+                ChunkedUploadSession {
+                    transfer_id: tid.clone(),
+                    raw_filename: raw_name.clone(),
+                    final_filename: final_name,
+                    destination_path: dest.clone(),
+                    received_bytes: 0,
+                    total_size: query.total_size,
+                    started_at: now,
+                    last_emit: now,
+                    window_bytes: 0,
+                    smoothed_speed: 0.0,
+                },
+            );
+        }
+
+        state.emit(UiEvent::UploadProgress(IncomingTransfer {
+            transfer_id: tid.clone(),
+            filename: raw_name.clone(),
+            received_bytes: 0,
+            total_bytes: Some(query.total_size),
+            speed_bytes_per_sec: 0.0,
+        }));
+
+        (dest, tid, raw_name)
+    } else {
+        let map = state.chunked_uploads.lock().unwrap();
+        let entry = map.get(&query.upload_id).ok_or((
+            StatusCode::BAD_REQUEST,
+            "Không tìm thấy phiên upload tương ứng (upload_id không tồn tại).".to_string(),
+        ))?;
+        (
+            entry.destination_path.clone(),
+            entry.transfer_id.clone(),
+            entry.raw_filename.clone(),
+        )
+    };
+
+    use tokio::io::AsyncWriteExt;
+    let mut out_file = if query.chunk_index == 0 {
+        tokio::fs::File::create(&destination_path).await
+    } else {
+        tokio::fs::OpenOptions::new()
+            .append(true)
+            .open(&destination_path)
+            .await
+    }
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Không thể mở tệp lưu trữ trên đĩa: {}", e),
+        )
+    })?;
+
+    let mut data_stream = body.into_data_stream();
+    while let Some(chunk_res) = data_stream.next().await {
+        let chunk = chunk_res.map_err(|e| {
+            // Nếu mất kết nối giữa chừng -> dọn dòng progress
+            if let Some(removed) = state.chunked_uploads.lock().unwrap().remove(&query.upload_id) {
+                state.emit(UiEvent::UploadFinished {
+                    transfer_id: removed.transfer_id,
+                });
+            }
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Lỗi đọc dữ liệu chunk: {}", e),
+            )
+        })?;
+
+        let chunk_len = chunk.len() as u64;
+        out_file.write_all(&chunk).await.map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Lỗi ghi chunk vào ổ cứng: {}", e),
+            )
+        })?;
+
+        let maybe_progress = {
+            let mut map = state.chunked_uploads.lock().unwrap();
+            if let Some(sess) = map.get_mut(&query.upload_id) {
+                sess.received_bytes += chunk_len;
+                sess.window_bytes += chunk_len;
+                let elapsed = sess.last_emit.elapsed();
+                if elapsed >= Duration::from_millis(80) {
+                    let secs = elapsed.as_secs_f64();
+                    let inst = if secs > 0.0 {
+                        sess.window_bytes as f64 / secs
+                    } else {
+                        0.0
+                    };
+                    sess.smoothed_speed = if sess.smoothed_speed == 0.0 {
+                        inst
+                    } else {
+                        sess.smoothed_speed * 0.65 + inst * 0.35
+                    };
+                    sess.last_emit = Instant::now();
+                    sess.window_bytes = 0;
+
+                    Some(IncomingTransfer {
+                        transfer_id: transfer_id.clone(),
+                        filename: raw_filename.clone(),
+                        received_bytes: sess.received_bytes,
+                        total_bytes: Some(sess.total_size.max(sess.received_bytes)),
+                        speed_bytes_per_sec: sess.smoothed_speed,
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+
+        if let Some(progress) = maybe_progress {
+            state.emit(UiEvent::UploadProgress(progress));
+        }
+    }
+
+    out_file.flush().await.map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Lỗi đồng bộ chunk xuống ổ cứng: {}", e),
+        )
+    })?;
+
+    // Nếu là mảnh cuối cùng -> hoàn tất file
+    if query.chunk_index + 1 == query.total_chunks {
+        let sess = state
+            .chunked_uploads
+            .lock()
+            .unwrap()
+            .remove(&query.upload_id);
+
+        if let Some(sess) = sess {
+            let secs = sess.started_at.elapsed().as_secs_f64();
+            let avg_speed = if secs > 0.0 {
+                sess.received_bytes as f64 / secs
+            } else {
+                sess.smoothed_speed
+            };
+
+            state.emit(UiEvent::UploadProgress(IncomingTransfer {
+                transfer_id: sess.transfer_id.clone(),
+                filename: sess.raw_filename.clone(),
+                received_bytes: sess.received_bytes,
+                total_bytes: Some(sess.received_bytes),
+                speed_bytes_per_sec: avg_speed,
+            }));
+
+            let received = ReceivedFile {
+                id: generate_random_token()[0..8].to_string(),
+                filename: sess.final_filename,
+                original_name: sess.raw_filename,
+                size_bytes: sess.received_bytes,
+                size_formatted: format_size(sess.received_bytes),
+                received_at: Local::now().format("%H:%M:%S").to_string(),
+                path: sess.destination_path.to_string_lossy().to_string(),
+            };
+
+            state.received_files.write().unwrap().push(received.clone());
+            state.emit(UiEvent::UploadFinished {
+                transfer_id: sess.transfer_id,
+            });
+            state.emit(UiEvent::FileReceived(received.clone()));
+
+            return Ok(Json(serde_json::json!({
+                "status": "completed",
+                "file": received
+            })));
+        }
+    }
+
+    Ok(Json(serde_json::json!({
+        "status": "chunk_received",
+        "chunk_index": query.chunk_index
+    })))
+}
+
+async fn handle_download_file(
+    AxumPath(file_id): AxumPath<String>,
+    Query(query): Query<SessionQuery>,
+    State(state): State<Arc<AppState>>,
+) -> Result<Response, (StatusCode, String)> {
     let session_id = query.session_id.as_deref().unwrap_or("");
     if !state.is_active_session(session_id) {
         return Err((

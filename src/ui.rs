@@ -277,18 +277,58 @@ impl ViDropApp {
         }
     }
 
+    fn disconnect_and_clear_ui(&mut self) {
+        self.state.disconnect_active_peer();
+        self.active_peer = None;
+        self.pair_modal = None;
+        self.shared_files.clear();
+        self.received_files.clear();
+        self.active_transfers.clear();
+    }
+
     fn toggle_internet_mode(&mut self, cx: &mut Context<Self>) {
+        // Luôn ngắt kết nối thiết bị hiện có và dọn trạng thái phiên khi chuyển giữa LAN ↔ Internet
+        let had_peer = self.active_peer.is_some();
+        self.disconnect_and_clear_ui();
+
         if self.server_info.is_internet_mode || self.tunnel_starting {
+            let was_internet = self.server_info.is_internet_mode;
             self.tunnel_starting = false;
             self.tunnel_status_msg = None;
-            self.tunnel_manager.stop(&self.state);
-            self.show_toast("📡 Đã tắt chế độ Internet — chuyển về mạng LAN (Wi-Fi)", cx);
+
+            if was_internet && had_peer {
+                // Đợi ngắn 180ms để sự kiện SSE "disconnected" kịp đẩy qua Cloudflare xuống điện thoại trước khi đóng tunnel
+                let tm = self.tunnel_manager.clone();
+                let st = self.state.clone();
+                self.tokio_handle.spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(180)).await;
+                    tm.stop(&st);
+                });
+            } else {
+                self.tunnel_manager.stop(&self.state);
+            }
+
+            if had_peer {
+                self.show_toast(
+                    "📡 Đã ngắt kết nối hiện tại và tắt chế độ Internet (quay về LAN)",
+                    cx,
+                );
+            } else {
+                self.show_toast("📡 Đã tắt chế độ Internet — chuyển về mạng LAN (Wi-Fi)", cx);
+            }
         } else {
             self.tunnel_starting = true;
             self.tunnel_status_msg = Some("🌐 Đang khởi tạo đường hầm Cloudflare...".to_string());
             self.tunnel_manager
                 .start(self.state.clone(), &self.tokio_handle);
-            cx.notify();
+            if had_peer {
+                self.show_toast(
+                    "🔌 Đã ngắt kết nối LAN hiện tại để chuyển sang chế độ Internet...",
+                    cx,
+                );
+            } else {
+                cx.notify();
+            }
         }
     }
 
@@ -297,11 +337,7 @@ impl ViDropApp {
             return;
         }
         // Ngắt phiên cũ và tạo đường hầm + link rút gọn mới
-        self.state.disconnect_active_peer();
-        self.active_peer = None;
-        self.shared_files.clear();
-        self.received_files.clear();
-        self.active_transfers.clear();
+        self.disconnect_and_clear_ui();
         self.tunnel_starting = true;
         self.tunnel_status_msg = Some("🔄 Đang tạo link Internet mới...".to_string());
         self.tunnel_manager

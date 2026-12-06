@@ -652,9 +652,14 @@
 
         <!-- TAB 2: RECEIVE (PC -> MOBILE) -->
         <div id="tabContentReceive" style="display: none;">
-          <p style="font-size: 0.85rem; color: var(--text-muted); margin-bottom: 0.75rem;">
-            Danh sách file do máy tính chia sẻ. Bấm "Tải về" để lưu vào điện thoại.
-          </p>
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; margin-bottom: 0.75rem;">
+            <p style="font-size: 0.85rem; color: var(--text-muted); margin: 0;">
+              Danh sách file do máy tính chia sẻ. Bấm "Tải về" để lưu vào điện thoại.
+            </p>
+            <button type="button" onclick="syncSessionStatus(true)" style="flex-shrink: 0; background: var(--bg-sub); border: 1px solid var(--border); color: var(--text); font-size: 0.75rem; font-weight: 600; padding: 0.3rem 0.65rem; border-radius: 8px; cursor: pointer;">
+              🔄 Làm mới
+            </button>
+          </div>
 
           <div class="file-list" id="pcSharedList">
             <div class="empty-tab" id="emptyShared">
@@ -715,6 +720,8 @@
 
     let selectedFiles = [];
     let eventSource = null;
+    let sseWatchdogInterval = null;
+    let lastSseEventAt = 0;
     let detectedDevice = '';
 
     function detectDeviceName() {
@@ -809,6 +816,33 @@
           eventSource.close();
         } catch (e) {}
         eventSource = null;
+      }
+      if (sseWatchdogInterval) {
+        clearInterval(sseWatchdogInterval);
+        sseWatchdogInterval = null;
+      }
+      lastSseEventAt = 0;
+    }
+
+    async function syncSessionStatus(showError = false) {
+      if (!currentSessionId) return;
+      try {
+        const resp = await fetch(
+          `/session-status?session_id=${encodeURIComponent(currentSessionId)}&_t=${Date.now()}`,
+          { cache: 'no-store' }
+        );
+        if (!resp.ok) return;
+        const data = await resp.json();
+        if (!data.connected) {
+          stopSseStream();
+          alert(data.message || 'Máy tính đã ngắt kết nối phiên làm việc này.');
+          clearSession();
+          checkServerStatus();
+          return;
+        }
+        updateSharedFiles(data.shared_files || []);
+      } catch (e) {
+        if (showError) console.error('Sync session status error:', e);
       }
     }
 
@@ -906,14 +940,20 @@
       const sseUrl = `/events?session_id=${encodeURIComponent(currentSessionId)}`;
       const es = new EventSource(sseUrl);
       eventSource = es;
+      lastSseEventAt = 0;
 
       es.addEventListener('shared_files', (event) => {
+        lastSseEventAt = Date.now();
         try {
           const data = JSON.parse(event.data);
           updateSharedFiles(data.files || []);
         } catch (e) {
           console.error('SSE shared_files parse error:', e);
         }
+      });
+
+      es.addEventListener('ping', () => {
+        lastSseEventAt = Date.now();
       });
 
       es.addEventListener('disconnected', (event) => {
@@ -929,8 +969,10 @@
       });
 
       es.onerror = () => {
-        // Trình duyệt tự động kết nối lại SSE khi mạng Wi-Fi hồi phục;
-        // nếu kết nối bị đóng hẳn, kiểm tra lại trạng thái phiên sau một nhịp ngắn.
+        // Nếu kết nối SSE bị gián đoạn tạm thời qua 4G/Cloudflare -> đồng bộ ngay qua /session-status
+        if (currentSessionId) {
+          syncSessionStatus(false);
+        }
         if (es.readyState === EventSource.CLOSED && currentSessionId) {
           setTimeout(() => {
             if (currentSessionId && (!eventSource || eventSource.readyState === EventSource.CLOSED)) {
@@ -939,13 +981,24 @@
           }, 1500);
         }
       };
+
+      // Cơ chế dự phòng thông minh: chỉ tự đồng bộ qua /session-status nếu SSE chưa nhận được
+      // sự kiện/nhịp ping nào trong >12 giây (ví dụ proxy nhà mạng chặn/buffer SSE)
+      sseWatchdogInterval = setInterval(() => {
+        if (!currentSessionId) return;
+        const sseHealthy = lastSseEventAt > 0 && (Date.now() - lastSseEventAt) < 12000;
+        if (!sseHealthy) {
+          syncSessionStatus(false);
+        }
+      }, 3000);
     }
 
     // Khi người dùng mở lại tab trên iOS Safari / Android Chrome sau khi khóa màn hình
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible' && currentSessionId) {
+        syncSessionStatus(false);
         if (!eventSource || eventSource.readyState === EventSource.CLOSED) {
-          checkServerStatus();
+          startSseStream();
         }
       }
     });
@@ -972,6 +1025,7 @@
         tabBtnReceive.classList.add('active');
         tabContentSend.style.display = 'none';
         tabContentReceive.style.display = 'block';
+        syncSessionStatus(false);
       }
     }
 

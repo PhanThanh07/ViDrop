@@ -8,8 +8,8 @@ use axum::{
     body::Body,
     extract::{DefaultBodyLimit, Multipart, Path as AxumPath, Query, State},
     http::{
-        HeaderMap, StatusCode,
-        header::{CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE},
+        HeaderMap, HeaderName, HeaderValue, StatusCode,
+        header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE, PRAGMA},
     },
     response::{
         Html, IntoResponse, Json, Response,
@@ -107,26 +107,26 @@ async fn handle_web_root() -> impl IntoResponse {
 
 async fn handle_check_peer(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let active = state.active_peer.read().unwrap();
-    if let Some(peer) = active.as_ref() {
-        (
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "valid": true,
-                "busy": true,
-                "active_peer_name": peer.client_name,
-                "device_info": peer.device_info
-            })),
-        )
+    let body = if let Some(peer) = active.as_ref() {
+        Json(serde_json::json!({
+            "valid": true,
+            "busy": true,
+            "active_peer_name": peer.client_name,
+            "device_info": peer.device_info
+        }))
     } else {
-        (
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "valid": true,
-                "busy": false,
-                "active_peer_name": null
-            })),
-        )
-    }
+        Json(serde_json::json!({
+            "valid": true,
+            "busy": false,
+            "active_peer_name": null
+        }))
+    };
+
+    (
+        StatusCode::OK,
+        [(CACHE_CONTROL, "no-store, no-cache")],
+        body,
+    )
 }
 
 async fn handle_pair_request(
@@ -250,28 +250,30 @@ async fn handle_session_status(
     let session_id = query.session_id.as_deref().unwrap_or("");
     let is_connected = state.is_active_session(session_id);
 
-    if !is_connected {
-        return Json(serde_json::json!({
+    let body = if !is_connected {
+        Json(serde_json::json!({
             "connected": false,
             "message": "Không có kết nối nào đang hoạt động hoặc máy tính đã ngắt kết nối."
-        }));
-    }
+        }))
+    } else {
+        let active_name = state
+            .active_peer
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|p| p.client_name.clone())
+            .unwrap_or_default();
 
-    let active_name = state
-        .active_peer
-        .read()
-        .unwrap()
-        .as_ref()
-        .map(|p| p.client_name.clone())
-        .unwrap_or_default();
+        let shared_files = state.shared_to_mobile.read().unwrap().clone();
 
-    let shared_files = state.shared_to_mobile.read().unwrap().clone();
+        Json(serde_json::json!({
+            "connected": true,
+            "client_name": active_name,
+            "shared_files": shared_files
+        }))
+    };
 
-    Json(serde_json::json!({
-        "connected": true,
-        "client_name": active_name,
-        "shared_files": shared_files
-    }))
+    ([(CACHE_CONTROL, "no-store, no-cache")], body)
 }
 
 enum SseStreamState {
@@ -293,7 +295,7 @@ enum SseStreamState {
 async fn handle_mobile_events(
     Query(query): Query<SessionQuery>,
     State(state): State<Arc<AppState>>,
-) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+) -> Response {
     let session_id = query.session_id.unwrap_or_default();
     let session_ok = state.is_active_session(&session_id);
 
@@ -309,112 +311,127 @@ async fn handle_mobile_events(
         SseStreamState::InitInvalid
     };
 
-    let event_stream = stream::unfold(initial_state, |stream_state| async move {
-        match stream_state {
-            SseStreamState::Done => None,
-            SseStreamState::InitInvalid => {
-                let payload = serde_json::json!({
-                    "message": "Phiên kết nối không hợp lệ hoặc máy tính đã ngắt kết nối."
-                });
-                let ev = Event::default()
-                    .event("disconnected")
-                    .data(payload.to_string());
-                Some((Ok(ev), SseStreamState::Done))
-            }
-            SseStreamState::InitValid {
-                state,
-                session_id,
-                rx,
-            } => {
-                let files = state.shared_to_mobile.read().unwrap().clone();
-                let payload = serde_json::json!({ "files": files });
-                let ev = Event::default()
-                    .event("shared_files")
-                    .data(payload.to_string());
-                Some((
-                    Ok(ev),
-                    SseStreamState::Streaming {
-                        state,
-                        session_id,
-                        rx,
-                    },
-                ))
-            }
-            SseStreamState::Streaming {
-                state,
-                session_id,
-                mut rx,
-            } => loop {
-                if !state.is_active_session(&session_id) {
+    let event_stream: std::pin::Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Send>> =
+        Box::pin(stream::unfold(initial_state, |stream_state| async move {
+            match stream_state {
+                SseStreamState::Done => None,
+                SseStreamState::InitInvalid => {
                     let payload = serde_json::json!({
-                        "message": "Máy tính đã ngắt kết nối phiên làm việc này."
+                        "message": "Phiên kết nối không hợp lệ hoặc máy tính đã ngắt kết nối."
                     });
                     let ev = Event::default()
                         .event("disconnected")
                         .data(payload.to_string());
-                    return Some((Ok(ev), SseStreamState::Done));
+                    Some((Ok(ev), SseStreamState::Done))
                 }
-
-                match rx.recv().await {
-                    Ok(MobileSseEvent::SharedFiles { files }) => {
-                        let payload = serde_json::json!({ "files": files });
-                        let ev = Event::default()
-                            .event("shared_files")
-                            .data(payload.to_string());
-                        return Some((
-                            Ok(ev),
-                            SseStreamState::Streaming {
-                                state,
-                                session_id,
-                                rx,
-                            },
-                        ));
-                    }
-                    Ok(MobileSseEvent::Disconnected { message }) => {
-                        let payload = serde_json::json!({ "message": message });
+                SseStreamState::InitValid {
+                    state,
+                    session_id,
+                    rx,
+                } => {
+                    let files = state.shared_to_mobile.read().unwrap().clone();
+                    let payload = serde_json::json!({ "files": files });
+                    let ev = Event::default()
+                        .event("shared_files")
+                        .data(payload.to_string());
+                    Some((
+                        Ok(ev),
+                        SseStreamState::Streaming {
+                            state,
+                            session_id,
+                            rx,
+                        },
+                    ))
+                }
+                SseStreamState::Streaming {
+                    state,
+                    session_id,
+                    mut rx,
+                } => loop {
+                    if !state.is_active_session(&session_id) {
+                        let payload = serde_json::json!({
+                            "message": "Máy tính đã ngắt kết nối phiên làm việc này."
+                        });
                         let ev = Event::default()
                             .event("disconnected")
                             .data(payload.to_string());
                         return Some((Ok(ev), SseStreamState::Done));
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => {
-                        // Đồng bộ lại trạng thái mới nhất nếu bị trễ tin nhắn
-                        if !state.is_active_session(&session_id) {
-                            let payload = serde_json::json!({
-                                "message": "Máy tính đã ngắt kết nối phiên làm việc này."
-                            });
+
+                    match rx.recv().await {
+                        Ok(MobileSseEvent::SharedFiles { files }) => {
+                            let payload = serde_json::json!({ "files": files });
+                            let ev = Event::default()
+                                .event("shared_files")
+                                .data(payload.to_string());
+                            return Some((
+                                Ok(ev),
+                                SseStreamState::Streaming {
+                                    state,
+                                    session_id,
+                                    rx,
+                                },
+                            ));
+                        }
+                        Ok(MobileSseEvent::Disconnected { message }) => {
+                            let payload = serde_json::json!({ "message": message });
                             let ev = Event::default()
                                 .event("disconnected")
                                 .data(payload.to_string());
                             return Some((Ok(ev), SseStreamState::Done));
                         }
-                        let files = state.shared_to_mobile.read().unwrap().clone();
-                        let payload = serde_json::json!({ "files": files });
-                        let ev = Event::default()
-                            .event("shared_files")
-                            .data(payload.to_string());
-                        return Some((
-                            Ok(ev),
-                            SseStreamState::Streaming {
-                                state,
-                                session_id,
-                                rx,
-                            },
-                        ));
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            if !state.is_active_session(&session_id) {
+                                let payload = serde_json::json!({
+                                    "message": "Máy tính đã ngắt kết nối phiên làm việc này."
+                                });
+                                let ev = Event::default()
+                                    .event("disconnected")
+                                    .data(payload.to_string());
+                                return Some((Ok(ev), SseStreamState::Done));
+                            }
+                            let files = state.shared_to_mobile.read().unwrap().clone();
+                            let payload = serde_json::json!({ "files": files });
+                            let ev = Event::default()
+                                .event("shared_files")
+                                .data(payload.to_string());
+                            return Some((
+                                Ok(ev),
+                                SseStreamState::Streaming {
+                                    state,
+                                    session_id,
+                                    rx,
+                                },
+                            ));
+                        }
+                        Err(broadcast::error::RecvError::Closed) => {
+                            return None;
+                        }
                     }
-                    Err(broadcast::error::RecvError::Closed) => {
-                        return None;
-                    }
-                }
-            },
-        }
-    });
+                },
+            }
+        }));
 
-    Sse::new(event_stream).keep_alive(
-        KeepAlive::new()
-            .interval(Duration::from_secs(15))
-            .text("ping"),
-    )
+    let mut resp = Sse::new(event_stream)
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(10))
+                .event(Event::default().event("ping").data("ok")),
+        )
+        .into_response();
+
+    // Tắt buffering & nén của Cloudflare / Reverse Proxy để SSE đẩy xuống điện thoại tức thì
+    let headers = resp.headers_mut();
+    headers.insert(
+        CACHE_CONTROL,
+        HeaderValue::from_static("no-cache, no-store, no-transform"),
+    );
+    headers.insert(PRAGMA, HeaderValue::from_static("no-cache"));
+    headers.insert(
+        HeaderName::from_static("x-accel-buffering"),
+        HeaderValue::from_static("no"),
+    );
+    resp
 }
 
 async fn handle_disconnect_session(
@@ -906,6 +923,7 @@ async fn handle_download_file(
         .header(CONTENT_TYPE, "application/octet-stream")
         .header(CONTENT_DISPOSITION, disposition)
         .header(CONTENT_LENGTH, file_size.to_string())
+        .header(CACHE_CONTROL, "no-store")
         .body(body)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 

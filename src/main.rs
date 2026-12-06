@@ -120,7 +120,7 @@ fn main() {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(880.0), px(620.0))),
             titlebar: Some(TitlebarOptions {
-                title: Some("Vi Drop - Truyền & Nhận File An Toàn Qua Wi-Fi".into()),
+                title: Some(format!("Vi Drop - {}", env!("CARGO_PKG_VERSION")).into()),
                 ..Default::default()
             }),
             ..Default::default()

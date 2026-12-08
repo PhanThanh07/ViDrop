@@ -1,6 +1,6 @@
 [package]
 name = "vidrop"
-version = "2.2.2"
+version = "2.2.3"
 description = "Vi Drop - Truyền & Nhận File An Toàn Qua Wi-Fi (GPUI Native)"
 authors = ["Vi Drop"]
 edition = "2024"
@@ -25,6 +25,9 @@ sha2 = "0.10"
 self-replace = "1.5"
 flate2 = "1"
 tar = "0.4"
+
+[build-dependencies]
+winresource = "0.1"
 
 [profile.release]
 opt-level = 3
